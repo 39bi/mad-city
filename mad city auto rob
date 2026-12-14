@@ -1,0 +1,2248 @@
+-- Mad City robbery controller: target-bound collection and recoverable attempts.
+local CONFIG = {
+    ui = true,
+    AUTO_START = false,
+    SPEED = 400,
+    CRUISE_Y = 250,
+    TOGGLE_KEY = 107,
+    PANEL_KEY = 303,
+    SAFE_X = 1168.92,
+    SAFE_Y = 0.80,
+    SAFE_Z = -89.80,
+    COLLECTION_SECONDS = 180,
+    HEIST_SECONDS = 360,
+    RETURN_SAFE = true,
+}
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local LP = Players and Players.LocalPlayer
+assert(LP and RunService, "Connect Matcha to Roblox before running this script")
+assert(type(keypress) == "function" and type(keyrelease) == "function", "Matcha input is unavailable")
+
+local oldOverlay=_G.MadCityRobberyDevelopmentTools
+if oldOverlay and type(oldOverlay.Remove)=="function" then pcall(oldOverlay.Remove) end
+
+local priorRobbery=_G.MadCityRobberyController
+local priorEarnings=type(priorRobbery)=="table" and tonumber(priorRobbery.Earnings) or 0
+local continuingHeist=type(priorRobbery)=="table" and priorRobbery.Active and priorRobbery.Heist or nil
+
+for _, name in ipairs({"MadCityController", "MadCityRobberyController", "MadCityHeistProbe", "MadCityHeistTest", "MadCityPortalProbe"}) do
+    local previous = _G[name]
+    if type(previous) == "table" and type(previous.Stop) == "function" then pcall(previous.Stop) end
+end
+
+local function finite(n)
+    return type(n) == "number" and n == n and math.abs(n) < 1000000
+end
+
+pcall(function()
+    if type(isfile) ~= "function" or not isfile("MadCity_Settings.json") then return end
+    local data = game:GetService("HttpService"):JSONDecode(readfile("MadCity_Settings.json"))
+    local s = data and data.settings
+    if type(s) ~= "table" then return end
+    if finite(data.version) and data.version >= 5 and finite(s.SAFE_X) and finite(s.SAFE_Y) and finite(s.SAFE_Z) then
+        CONFIG.SAFE_X, CONFIG.SAFE_Y, CONFIG.SAFE_Z = s.SAFE_X, s.SAFE_Y, s.SAFE_Z
+    end
+    if finite(s.SPEED) then CONFIG.SPEED = math.max(25, math.min(600, s.SPEED)) end
+end)
+
+local settingsFile="MadCity_Robbery_Settings.json"
+local saved={}
+pcall(function()
+    if type(isfile)=="function" and isfile(settingsFile) then
+        local data=game:GetService("HttpService"):JSONDecode(readfile(settingsFile))
+        if type(data)=="table" then saved=data end
+    end
+end)
+local enabledHeists=type(saved.heists)=="table" and saved.heists or {}
+local layout=type(saved.layout)=="table" and saved.layout or {anchorX=.95,anchorY=.5,zoom=1}
+if (tonumber(saved.version) or 1)<2 then
+    if layout.tab==2 then layout.tab=3 elseif layout.tab==3 then layout.tab=4 end
+end
+local payoutHistory=type(saved.payouts)=="table" and saved.payouts or {}
+local bagLimits=saved.limitVersion==4 and type(saved.bagLimits)=="table" and saved.bagLimits or {}
+local profileKey,profileCheckAt=nil,0
+for _,key in ipairs({"SPEED","CRUISE_Y","TOGGLE_KEY","PANEL_KEY"}) do
+    local value=type(saved.settings)=="table" and saved.settings[key]
+    if finite(value) then CONFIG[key]=value end
+end
+CONFIG.SPEED=math.max(25,math.min(600,CONFIG.SPEED))
+CONFIG.CRUISE_Y=math.max(100,math.min(600,CONFIG.CRUISE_Y))
+if CONFIG.TOGGLE_KEY==CONFIG.PANEL_KEY then CONFIG.TOGGLE_KEY,CONFIG.PANEL_KEY=107,303 end
+for _,key in ipairs({"RETURN_SAFE","AUTO_START"}) do
+    if type(saved.settings)=="table" and type(saved.settings[key])=="boolean" then CONFIG[key]=saved.settings[key] end
+end
+if (tonumber(saved.version) or 0)<3 then CONFIG.AUTO_START=true end
+local ctl = {Build="2026-12-14-main-only-21",Active = true, Paused = CONFIG.ui and not CONFIG.AUTO_START or false, State = "Starting", Heist = nil,
+    Earnings = finite(saved.earnings) and math.max(0,saved.earnings) or math.max(0,priorEarnings or 0),
+    SessionEarnings=0,ServerEarnings=0,Completed=0,CurrentBag=0,LastReward=0}
+ctl.ResumeHeist=saved.server==tostring(game.JobId) and saved.activeHeist or nil
+ctl.PausedTime=0
+ctl.PauseAt=ctl.Paused and os.clock() or nil
+_G.MadCityRobberyController = ctl
+local root, humanoid, characterAddress, goal, frameConnection, inputConnection
+local heldToolKey
+local followPart,followOffset,uiDestroy,uiInput,saveDirty,saveAt
+local followAnchor,followAnchorOffset
+local movementVersion,reachedVersion=0,-1
+local monitorMoney
+local portalExpected,portalPosition,portalTransferred
+local currentDefinition,currentGeneration,pendingReceipt
+local abortReason
+local shipSample,shipSampleAt,shipStableAt,shipSampleId
+local trainSpawnId,trainSpawnCount,trainSpawnStable,trainSpawnPoll,trainSpawnComplete
+local shipDock=Vector3.new(2355.81,78,203.66)
+local hazards,threats={},{}
+local hazardScanAt,threatScanAt,lastHealth=0,0,nil
+local lastBalance,lastMoneyPoll,lastReceiptTitle=nil,0,nil
+local creditedReceipts=saved.server==tostring(game.JobId) and type(saved.receipts)=="table" and saved.receipts or {}
+local zeroVelocity=Vector3.new(0,0,0)
+local holding = false
+local characterEpoch = 0
+local activeEpoch, deadline
+local cachedLoot, cachedPopup, cachedTip
+local lastRefresh, lastStatePoll, lastMovingPoll = 0, 0, 0
+local ledger = _G.MadCityRobberyLedger
+if type(ledger) ~= "table" or ledger.server ~= tostring(game.JobId) then
+    ledger = {server = tostring(game.JobId), states = saved.server==tostring(game.JobId) and type(saved.ledger)=="table" and saved.ledger or {}}
+    _G.MadCityRobberyLedger = ledger
+end
+for name,heistState in pairs(ledger.states) do
+    if name=="Train" and heistState.result=="Paid" and heistState.fullConfirmed~=true then
+        heistState.result="Receipt only"; heistState.paidGeneration=nil
+    end
+    if heistState.result=="Retry queued" then
+        heistState.result="Interrupted"; heistState.attempted=heistState.generation; heistState.retryAfter=nil
+    end
+    if heistState.result=="In Progress" or heistState.result=="Awaiting Payout" then heistState.result="Interrupted" end
+end
+
+local function log(s)
+    print("[MadCity Robbery] " .. s)
+end
+
+local function state(s)
+    if ctl.State ~= s then ctl.State = s; log(s) end
+end
+
+local function activeClock()
+    local now=os.clock()
+    return now-ctl.PausedTime-(ctl.PauseAt and now-ctl.PauseAt or 0)
+end
+
+local function requestSave()
+    saveDirty=true
+    saveAt=saveAt or os.clock()+1
+end
+
+local function saveSettings(force)
+    if not force and (not saveDirty or os.clock()<(saveAt or 0)) then return end
+    local ok,err=pcall(function()
+        writefile(settingsFile,game:GetService("HttpService"):JSONEncode({version=3,earnings=ctl.Earnings,
+            server=tostring(game.JobId),serverEarnings=ctl.ServerEarnings,payouts=payoutHistory,heists=enabledHeists,layout=layout,
+            activeHeist=(pendingReceipt and pendingReceipt.seenBag and pendingReceipt.heist) or ctl.Heist,
+            pending=pendingReceipt,balance=lastBalance,receipts=creditedReceipts,
+            ledger=ledger.states,bagLimits=bagLimits,limitVersion=4,
+            settings={SPEED=CONFIG.SPEED,CRUISE_Y=CONFIG.CRUISE_Y,TOGGLE_KEY=CONFIG.TOGGLE_KEY,PANEL_KEY=CONFIG.PANEL_KEY,
+                RETURN_SAFE=CONFIG.RETURN_SAFE,AUTO_START=CONFIG.AUTO_START}}))
+    end)
+    if ok then saveDirty=false; saveAt=nil
+    else saveAt=os.clock()+10; ctl.SaveError=tostring(err) end
+end
+if saved.server==tostring(game.JobId) and finite(saved.serverEarnings) then ctl.ServerEarnings=math.max(0,saved.serverEarnings) end
+if saved.server==tostring(game.JobId) then
+    if finite(saved.balance) then lastBalance=saved.balance end
+    if type(saved.pending)=="table" and type(saved.pending.heist)=="string" and finite(saved.pending.credits) then pendingReceipt=saved.pending end
+end
+
+local function beginHold(name,seconds,key)
+    ctl.HoldName=name; ctl.HoldStart=activeClock(); ctl.HoldSeconds=seconds; ctl.HoldKey=key or "E"
+end
+
+local function release()
+    if holding then pcall(keyrelease, 69); holding = false end
+end
+
+ctl.Stop = function()
+    if not ctl.Active then return end
+    ctl.Active = false
+    ctl.HoldName=nil
+    release()
+    pcall(keyrelease, 70)
+    if heldToolKey then pcall(keyrelease,heldToolKey); heldToolKey=nil end
+    if frameConnection then frameConnection:Disconnect() end
+    if inputConnection then inputConnection:Disconnect() end
+    if uiDestroy then uiDestroy() end
+    saveSettings(true)
+    goal = nil
+    log("Stopped")
+end
+
+local function distance(a, b)
+    local x, y, z = a.X-b.X, a.Y-b.Y, a.Z-b.Z
+    return math.sqrt(x*x+y*y+z*z)
+end
+
+local function child(parent, name)
+    return parent and parent:FindFirstChild(name)
+end
+
+local function refresh()
+    local char = LP.Character
+    local nextRoot = child(char, "HumanoidRootPart")
+    local address = nextRoot and nextRoot.Address
+    if address ~= characterAddress then
+        characterEpoch = characterEpoch + 1
+        characterAddress = address
+        ctl.PauseAnchor=nil; ctl.PauseHoldAt=nil
+        goal = nil
+        followPart,followOffset=nil,nil
+        portalExpected,portalPosition,portalTransferred=nil,nil,nil
+        release()
+    end
+    root = nextRoot
+    humanoid = char and char:FindFirstChildOfClass("Humanoid")
+    if ctl.Paused and not ctl.PauseAnchor and root and humanoid and humanoid.Health and humanoid.Health>0 then
+        ctl.PauseAnchor=root.Position
+    end
+    local pg = child(LP, "PlayerGui")
+    local main = child(pg, "MainGUI")
+    cachedLoot = child(child(child(main, "StatsHUD"), "CashBagHUD"), "Cash")
+    cachedPopup = child(pg, "Popup")
+    cachedTip = child(child(child(pg, "MessageGUI"), "Message"), "Tip")
+    lastRefresh = os.clock()
+end
+
+local definitions = {
+    {name="Casino", status="Casino", kind="items",loot={Trayy=1.5}},
+    {name="Bank", status="Bank", kind="volume"},
+    {name="Club", status="Club", kind="items", loot={ClubDiamond=1.5,MoneyStack=1.5}, setup={HackKeyPad=20}},
+    {name="Jewelry", status="Jewel", kind="jewelry"},
+    {name="Pyramid", status="Pyramid", kind="items", loot={TreasurePyramid=1.5}},
+    {name="Mall", status="Mall", kind="items", loot={MallClothing=2,MallClothingRack=2,MallPhone=5,MallLaptop=5,MallCashRegister=5}, setup={MallGate=10}},
+    {name="Train", kind="items", loot={CashTrain=2,ComputerTrain=5,GoldTrain=3,DiamondTrain=3}, setup={TrainHatch=7.5,TrainDoor=7.5,Safe=7.5}},
+    {name="Plane", kind="items", loot={PlaneCrate=7.5}, setup={HackKeypad=10,PlaneButton=0.5}},
+    {name="Ship",kind="volume"},
+}
+-- Native bag units for this Chapter 1 place/profile, checked against the
+-- repeated confirmed payouts: dollars, diamonds, treasure, weapons and gold.
+-- Train is a generated set of loot sources and has no fixed cash target.
+local heistCapacities={Bank=3000,Casino=4000,Club=6000,Mall=6000,Jewelry=30,Pyramid=15,Plane=5,Ship=20}
+for _,d in ipairs(definitions) do
+    if enabledHeists[d.name]==nil then enabledHeists[d.name]=true end
+    if tostring(game.PlaceId)=="91282350711571" then d.capacity=heistCapacities[d.name] end
+end
+ctl.Definitions=definitions
+ctl.Heists=ledger.states
+ctl.SetIgnored=function(name,ignored)
+    if type(ignored)~="boolean" then return false end
+    for _,d in ipairs(definitions) do
+        if d.name==name then enabledHeists[name]=not ignored; requestSave(); return true end
+    end
+    return false
+end
+ctl.IsIgnored=function(name) return enabledHeists[name]==false end
+
+local function base(d)
+    local heists = child(workspace, "Heists")
+    if d.name == "Jewelry" then return child(heists, "JewelryStore") end
+    if d.name == "Club" or d.name == "Pyramid" or d.name == "Train" then return child(workspace, d.name) end
+    if d.name == "Plane" then
+        local cargo=child(workspace,"CargoPlane")
+        return child(cargo,"Plane") or cargo
+    end
+    if d.name == "Ship" then return child(child(workspace,"Ship"),"Boat") end
+    return child(heists, d.name)
+end
+
+local function part(v)
+    return v.ClassName == "Part" or v.ClassName == "MeshPart" or v.ClassName == "UnionOperation"
+end
+
+local function usable(v, d)
+    if not v or not v.Parent or not part(v) then return false end
+    local p = v.Position
+    if not p or not finite(p.X) or not finite(p.Y) or not finite(p.Z) then return false end
+    if math.abs(p.Y)>2000 and not (d and (d.name=="Pyramid" or d.name=="Plane") and d.inside and math.abs(p.Y)<100000) then return false end
+    if d and d.name=="Train" and d.loot and d.loot[v.Name] and v.Transparency>=1 then return false end
+    return true
+end
+
+local function scan(d, names)
+    local found, seen = {}, {}
+    local containers = {base(d)}
+    if d.name == "Club" or d.name == "Pyramid" or d.name == "Casino" or d.name == "Plane" then
+        containers[#containers+1] = child(workspace, "ObjectSelection")
+    end
+    for _, container in ipairs(containers) do
+        if container then
+            local candidates
+            if container.Name=="ObjectSelection" then
+                candidates={}
+                for _, model in ipairs(container:GetChildren()) do
+                    if names[model.Name] then
+                        if part(model) then candidates[#candidates+1]=model
+                        else
+                            for _, object in ipairs(model:GetChildren()) do candidates[#candidates+1]=object end
+                        end
+                    end
+                end
+            else candidates=container:GetDescendants() end
+            for _, v in ipairs(candidates) do
+                if names[v.Name] and usable(v, d) then
+                    local requiresEvent=v.Name=="HackComputer" or v.Name=="HackKeyPad" or v.Name=="HackKeypad" or v.Name=="PlaneButton"
+                        or (d.loot and d.loot[v.Name] and d.name~="Train")
+                    local event
+                    if requiresEvent then
+                        local script=child(v,v.Name) or v:FindFirstChildOfClass("Script")
+                        event=child(script,"Event")
+                    end
+                    local address = tostring(v.Address)
+                    if (not requiresEvent or (event and event.ClassName=="RemoteEvent")) and not seen[address] then found[#found+1]=v; seen[address]=true end
+                end
+            end
+        end
+    end
+    return found
+end
+
+local function trainReady(b,d)
+    if not b then trainSpawnId=nil; trainSpawnComplete=false; return false end
+    local id=tostring(b.Address)
+    if trainSpawnId~=id then
+        trainSpawnId=id; trainSpawnCount=nil; trainSpawnStable=nil; trainSpawnPoll=0; trainSpawnComplete=false
+    end
+    if not child(b,"Front1") or not child(b,"Rear1") then return false end
+    for i=1,4 do if not child(b,"Mid"..tostring(i)) then return nil end end
+    if trainSpawnComplete then return true end
+    local now=os.clock()
+    if now-(trainSpawnPoll or 0)<.5 then return nil end
+    trainSpawnPoll=now
+    local count=#scan(d,d.loot)
+    if count>0 and count==trainSpawnCount then
+        if trainSpawnStable and now-trainSpawnStable>=1 then trainSpawnComplete=true; return true end
+    else trainSpawnCount=count; trainSpawnStable=now end
+    return nil
+end
+
+local function shipReady(b)
+    local target=child(b,"GetMoney")
+    if not usable(target) then ctl.ShipReason="Not present"; return false end
+    local p,now=target.Position,os.clock()
+    local id=tostring(b.Address)
+    if id~=shipSampleId then shipSample,shipSampleAt,shipStableAt,shipSampleId=p,now,nil,id; return false end
+    local nearDock=math.sqrt((p.X-shipDock.X)^2+(p.Z-shipDock.Z)^2)<400
+    if shipSample and now-shipSampleAt>=.15 then
+        local speed=distance(p,shipSample)/math.max(.01,now-shipSampleAt)
+        ctl.ShipSpeed=speed
+        if speed>.8 then shipStableAt=nil else shipStableAt=shipStableAt or now end
+        shipSample,shipSampleAt=p,now
+    end
+    if not nearDock then ctl.ShipReason="Away from dock"; return false end
+    if not shipStableAt or now-shipStableAt<3 then ctl.ShipReason="Moving"; return false end
+    ctl.ShipReason="Docked"
+    return true
+end
+
+local function pollStates()
+    local folder = child(game:GetService("ReplicatedStorage"), "HeistStatus")
+    local movingPoll=os.clock()-lastMovingPoll>5
+    for _, d in ipairs(definitions) do
+        local open, identity = false, nil
+        if d.status then
+            local value = child(child(folder, d.status), "Locked")
+            open = value ~= nil and value.Value == false
+        else
+            if movingPoll then
+                local b = base(d)
+                if b then
+                    if d.name=="Plane" then open=usable(child(b,"Tele1"))
+                    elseif d.name=="Train" then open=child(b,"Front1")~=nil
+                    else
+                        local items = scan(d, d.loot or {GetMoney=true})
+                        open = #items > 0
+                    end
+                    identity = b.Address
+                end
+            else
+                local old=ledger.states[d.name]
+                open=old and old.open or false
+                identity=old and old.identity
+            end
+        end
+        if d.name=="Train" then
+            local train=base(d); local ready=trainReady(train,d)
+            identity=train and train.Address
+            if ready==nil then
+                local old=ledger.states[d.name]
+                open=old and old.open and old.identity==identity or false
+            else open=ready end
+        end
+        if d.name=="Ship" then
+            local boat=base(d); open=shipReady(boat); identity=boat and boat.Address
+        end
+        local s = ledger.states[d.name]
+        if not s then s={generation=0,open=false}; ledger.states[d.name]=s end
+        if open and (not s.open or (identity and identity ~= s.identity)) then
+            s.generation=s.generation+1
+            s.result=nil; s.retries=0; s.retryAfter=nil; s.fullConfirmed=false
+            s.claimedSources=nil; s.expectedSources=nil; s.expectedValueCents=nil; s.sourceIdentity=nil
+            s.mallClaimed=nil; s.mallExamined=nil
+            s.openedAt=os.clock()
+        end
+        if open and not finite(s.openedAt) then s.openedAt=os.clock() end
+        if s.open and not open then
+            s.closedGeneration=s.generation
+            if pendingReceipt and pendingReceipt.heist==d.name and pendingReceipt.generation==s.generation then
+                pendingReceipt.closedDuringRun=true; requestSave()
+            end
+        end
+        s.open, s.identity = open, identity
+        if currentDefinition and currentDefinition.name==d.name and not open and not ctl.Delivering then
+            abortReason="Heist closed"
+            goal=nil; followPart,followOffset=nil,nil
+            release()
+        end
+    end
+    if movingPoll then lastMovingPoll=os.clock() end
+    lastStatePoll = os.clock()
+end
+
+local function alive()
+    return root and humanoid and type(humanoid.Health)=="number" and humanoid.Health>0
+end
+
+local function arrested()
+    local team=LP.Team and string.lower(LP.Team.Name) or ""
+    local char=LP.Character
+    return team=="prisoners" or team=="prisoner" or child(char,"Arresting")~=nil or child(char,"Arrested")~=nil
+end
+
+local function mainHeistReady()
+    for _,d in ipairs(definitions) do
+        local st=ledger.states[d.name]
+        if st and st.open and st.attempted~=st.generation and enabledHeists[d.name]~=false
+            and (not st.retryAfter or os.clock()>=st.retryAfter) then return true end
+    end
+    return false
+end
+
+local function valid()
+    return ctl.Active and not abortReason and (ctl.Recovering or not arrested()) and alive() and (not activeEpoch or activeEpoch==characterEpoch)
+end
+
+-- Cache geometry infrequently. Expanded oriented bounds protect the whole avatar.
+local function scanSafety(d)
+    if os.clock()-hazardScanAt>5 then
+        hazardScanAt=os.clock(); hazards={}
+        local b=d and base(d)
+        if b then
+            for _,v in ipairs(b:GetDescendants()) do
+                if part(v) and usable(v,d) then
+                    local n=string.lower(v:GetFullName())
+                    if n:find("laser",1,true) or n:find("lava",1,true) or n:find("killbrick",1,true)
+                        or n:find("spike",1,true) or n:find("damagepart",1,true) then
+                        hazards[#hazards+1]=v
+                    end
+                end
+            end
+        end
+        ctl.HazardCount=#hazards
+    end
+    if os.clock()-threatScanAt>1 then
+        threatScanAt=os.clock(); threats={}
+        for _,p in ipairs(Players:GetPlayers()) do
+            local team=p.Team and string.lower(p.Team.Name) or ""
+            if p.UserId~=LP.UserId and (team=="police" or team=="heroes") then
+                local c=p.Character; local r=child(c,"HumanoidRootPart"); local h=c and c:FindFirstChildOfClass("Humanoid")
+                if r and h and h.Health and h.Health>0 then threats[#threats+1]=r end
+            end
+        end
+        local npc=child(d and base(d),"NPC")
+        if npc then
+            for _,v in ipairs(npc:GetDescendants()) do
+                if v.Name=="HumanoidRootPart" then threats[#threats+1]=v end
+            end
+        end
+    end
+end
+
+local function segmentHazard(a,b)
+    for _,v in ipairs(hazards) do
+        if v.Parent and v.Transparency<1 then
+            local cf,size=v.CFrame,v.Size
+            local p,q=cf:PointToObjectSpace(a),cf:PointToObjectSpace(b)
+            local low,high=0,1
+            for _,axis in ipairs({"X","Y","Z"}) do
+                local half=size[axis]/2+(axis=="Y" and 3.2 or 2.2)
+                local delta=q[axis]-p[axis]
+                if math.abs(delta)<.0001 then
+                    if math.abs(p[axis])>half then low=2; break end
+                else
+                    local t1,t2=(-half-p[axis])/delta,(half-p[axis])/delta
+                    if t1>t2 then t1,t2=t2,t1 end
+                    low=math.max(low,t1); high=math.min(high,t2)
+                end
+            end
+            if low<=high then return true end
+        end
+    end
+    return false
+end
+
+local function threatAt(p,radius)
+    for _,v in ipairs(threats) do
+        if v.Parent and v.Position and distance(v.Position,p)<radius then return true end
+    end
+    return false
+end
+
+local function waitFor(seconds)
+    local finish = os.clock()+seconds
+    while ctl.Active and os.clock()<finish do
+        if os.clock()-lastRefresh>.25 then refresh() end
+        if os.clock()-lastStatePoll>.5 then pollStates() end
+        if currentDefinition and not ctl.Delivering then
+            scanSafety(currentDefinition)
+            if alive() and lastHealth and humanoid.Health<lastHealth-1 then abortReason="Taking damage" end
+            lastHealth=alive() and humanoid.Health or nil
+            if root and threatAt(root.Position,12) then abortReason="Police or guard nearby" end
+        end
+        if not valid() or (deadline and os.clock()>deadline) then ctl.HoldName=nil; release(); return false end
+        while ctl.Active and ctl.Paused do
+            release()
+            local before=os.clock()
+            task.wait(.1)
+            local elapsed=os.clock()-before
+            finish=finish+elapsed
+            if deadline then deadline=deadline+elapsed end
+            if not valid() then return false end
+        end
+        task.wait(.05)
+    end
+    return valid()
+end
+
+local function checkPortal()
+    if portalExpected==nil or not root then return false end
+    local p=root.Position
+    if (portalExpected and p.Y>5000) or (not portalExpected and p.Y<2000) then
+        if not portalTransferred then
+            portalTransferred=true
+            portalPosition=p
+            goal=p
+            followPart,followOffset=nil,nil
+        end
+        return true
+    end
+    return false
+end
+
+local function rawMoveTo(p, targetPart, offset)
+    ctl.HoldName=nil
+    if checkPortal() then return true end
+    release()
+    movementVersion=movementVersion+1; reachedVersion=-1
+    goal = p
+    followPart,followOffset=targetPart,offset
+    followAnchor,followAnchorOffset=nil,nil
+    if targetPart and currentDefinition and currentDefinition.name=="Train" then
+        local anchor=child(targetPart.Parent,"Body")
+        if anchor and anchor.CFrame then
+            followAnchor=anchor
+            followAnchorOffset=anchor.CFrame:PointToObjectSpace(p)
+        end
+    end
+    local started=activeClock()
+    local timeout=distance(root.Position,p)/CONFIG.SPEED*2+8
+    local closest=distance(root.Position,p)
+    local progressAt=activeClock()
+    while valid() do
+        if ctl.Delivering and ctl.DeliveryBagCleared then return true end
+        if checkPortal() then return true end
+        if targetPart and not usable(targetPart,currentDefinition) then
+            goal=nil; followPart,followOffset=nil,nil; return false
+        end
+        if targetPart and targetPart.Parent then p=targetPart.Position+offset end
+        local arrival=targetPart and 3 or .65
+        if distance(root.Position,p)<=arrival or targetPart and reachedVersion==movementVersion then break end
+        local remaining=distance(root.Position,p)
+        if remaining<closest-.5 then closest=remaining; progressAt=activeClock() end
+        if activeClock()-progressAt>3 or activeClock()-started>timeout then
+            goal=nil; followPart,followOffset=nil,nil; return false
+        end
+        if not waitFor(.05) then return false end
+    end
+    return valid()
+end
+
+local function moveTo(p,targetPart,offset)
+    if not alive() then return false end
+    if currentDefinition then scanSafety(currentDefinition) end
+    if segmentHazard(root.Position,p) then
+        -- Prefer overhead routes; Jewelry must stay above its floor.
+        local high=math.max(root.Position.Y,p.Y)+12
+        local up=Vector3.new(root.Position.X,high,root.Position.Z)
+        local across=Vector3.new(p.X,high,p.Z)
+        if not segmentHazard(root.Position,up) and not segmentHazard(up,across) and not segmentHazard(across,p) then
+            return rawMoveTo(up) and rawMoveTo(across) and rawMoveTo(p,targetPart,offset)
+        end
+        if currentDefinition and currentDefinition.name=="Jewelry" then
+            ctl.LastBlocked="No safe Jewelry approach"; return false
+        end
+        local low=math.min(root.Position.Y,p.Y)-14
+        for _,v in ipairs(hazards) do
+            if v.Parent then low=math.min(low,v.Position.Y-v.Size.Magnitude/2-5) end
+        end
+        local a=Vector3.new(root.Position.X,low,root.Position.Z)
+        local b=Vector3.new(p.X,low,p.Z)
+        if segmentHazard(root.Position,a) or segmentHazard(a,b) or segmentHazard(b,p) then
+            ctl.LastBlocked="Unsafe laser approach"; return false
+        end
+        if not rawMoveTo(a) or not rawMoveTo(b) then return false end
+    end
+    return rawMoveTo(p,targetPart,offset)
+end
+
+local function travel(p)
+    if not alive() then return false end
+    if root.Position.Y>5000 and p.Y<2000 and portalExpected~=false then
+        state("Exit the interior before travelling"); return false
+    end
+    if distance(root.Position,p)<50 then return moveTo(p) end
+    local start=root.Position
+    local height=math.max(CONFIG.CRUISE_Y,start.Y+12,p.Y+12)
+    state("Travelling to " .. (ctl.Delivering and "delivery" or ctl.Heist or "safe place"))
+    return moveTo(Vector3.new(start.X,height,start.Z))
+        and moveTo(Vector3.new(p.X,height,p.Z))
+        and moveTo(p)
+end
+
+local function cash()
+    local v=child(child(LP,"leaderstats"),"Cash")
+    return v and tonumber(v.Value)
+end
+
+local function bag()
+    local marker=child(LP,"CriminalMarker")
+    local amount=child(cachedLoot,"Amount")
+    local info=child(cachedLoot,"Info")
+    local text=amount and tostring(amount.Text) or "0"
+    local value=tonumber((string.gsub(text,"[^%d%.]",""))) or 0
+    local carrying=marker and marker.Value==true or false
+    return carrying, carrying and value or 0, info and tostring(info.Text) or ""
+end
+
+local function bagWorth()
+    local carrying,amount=bag()
+    if not carrying then return 0 end
+    local label=child(cachedLoot,"CashStolen")
+    local kind=label and label.Text or ""
+    local factor=({Diamonds=500/3,Treasure=500,Weapons=1000,Intel=750,Gold=100})[kind] or 1
+    return amount*factor
+end
+
+local function bagProfile()
+    if profileKey and os.clock()<profileCheckAt then return profileKey end
+    profileCheckAt=os.clock()+10
+    local passes={}
+    for _,v in ipairs(LP:GetChildren()) do
+        if #v.Name>=6 and string.match(v.Name,"^%d+$") then passes[#passes+1]=v.Name end
+    end
+    table.sort(passes)
+    profileKey=tostring(LP.UserId)..":"..table.concat(passes,",")
+    if type(bagLimits[profileKey])~="table" then bagLimits[profileKey]={} end
+    return profileKey
+end
+
+local function bagLimitKey(d)
+    local reason=child(cachedLoot,"CashStolen")
+    local kind=reason and string.lower(tostring(reason.Text)):gsub("[^%w]","") or ""
+    local fixed={Bank="cashreward",Casino="cashreward",Club="cashreward",Mall="cashreward",Jewelry="diamonds",Pyramid="treasure",Plane="weapons",Ship="gold"}
+    if d and fixed[d.name] then kind=fixed[d.name] end
+    return d and d.name.."|"..kind or nil
+end
+
+local function rememberBagLimit(d,amount)
+    local key=bagLimitKey(d)
+    if key and finite(amount) and amount>0 then
+        bagLimits[bagProfile()][key]=amount
+        requestSave()
+    end
+end
+
+local function armReceipt(d)
+    if pendingReceipt then
+        local carrying=bag()
+        if pendingReceipt.seenBag or carrying then return end
+        pendingReceipt=nil
+    end
+    pendingReceipt={heist=d and d.name or "Recovered bag",generation=d and ledger.states[d.name].generation,
+        startedOpen=d and ledger.states[d.name] and ledger.states[d.name].open==true,
+        credits=ctl.ServerEarnings,at=os.clock(),seenBag=false,sawLootTitle=false,
+        id=tostring(game.JobId)..":"..tostring(LP.UserId)..":"..tostring(os.clock())}
+    pendingReceipt.messages={}
+    local messages=child(child(child(LP,"PlayerGui"),"MessageGUI"),"MessageHUD")
+    if messages then
+        for _,box in ipairs(messages:GetChildren()) do pendingReceipt.messages[tostring(box.Address)]=true end
+    end
+    requestSave()
+end
+
+monitorMoney=function()
+    local now=os.clock()
+    if now-lastMoneyPoll<.1 then return end
+    lastMoneyPoll=now
+    local balance=cash()
+    if balance then
+        if lastBalance and balance>lastBalance then
+            ctl.ServerEarnings=ctl.ServerEarnings+balance-lastBalance
+            requestSave()
+        end
+        lastBalance=balance
+    end
+    local carrying,amount,info=bag()
+    if ctl.Delivering and not carrying then ctl.DeliveryBagCleared=true end
+    local title=child(cachedLoot,"CashStolen")
+    title=title and tostring(title.Text) or ""
+    ctl.CurrentBag=amount
+    if not carrying then ctl.BagFull=false; ctl.BagLimit=nil end
+    ctl.BagKind=title
+    local factor=({Diamonds=500/3,Treasure=500,Weapons=1000,Intel=750,Gold=100})[title] or 1
+    ctl.BagValue=amount*factor
+    local ticket=pendingReceipt
+    if not ticket then return end
+    if carrying then
+        if not ticket.seenBag then requestSave() end
+        ticket.seenBag=true
+        if title~="Robbery Success!" then ticket.sawLootTitle=true end
+        ticket.lastBag=amount
+        ticket.lastLoot=title
+        ticket.clearedAt=nil
+    elseif ticket.seenBag then
+        if not ticket.clearedAt then requestSave() end
+        ticket.clearedAt=ticket.clearedAt or now
+        if title=="Robbery Success!" and ticket.sawLootTitle then
+            local value=child(cachedLoot,"Amount")
+            local reward=value and tonumber((string.gsub(tostring(value.Text),"[^%d%.]","")))
+            if reward and reward>0 then ticket.reward=reward end
+        end
+        if ticket.reward and ctl.ServerEarnings-ticket.credits>=ticket.reward then
+            local reward=ticket.reward
+            if ticket.id and creditedReceipts[ticket.id] then pendingReceipt=nil; requestSave(); return end
+            if ticket.id then creditedReceipts[ticket.id]=true end
+            ctl.Earnings=ctl.Earnings+reward
+            ctl.SessionEarnings=ctl.SessionEarnings+reward
+            if ticket.verifiedDelivery then ctl.Completed=ctl.Completed+1 end
+            ctl.LastReward=reward
+            local history=payoutHistory[ticket.heist] or {count=0,max=0}
+            history.last=reward
+            history.max=math.max(history.max or 0,reward)
+            history.count=(history.count or 0)+1
+            payoutHistory[ticket.heist]=history
+            local heistState=ledger.states[ticket.heist]
+            if heistState then
+                heistState.fullConfirmed=ticket.verifiedDelivery==true and ticket.wasFullAtDelivery==true
+                heistState.sources=ticket.sources
+                if ticket.verifiedDelivery then heistState.paidGeneration=ticket.generation end
+                if heistState.generation==ticket.generation then heistState.result=ticket.verifiedDelivery and (ticket.wasFullAtDelivery and "Paid" or "Closed payout") or "Partial payout" end
+                heistState.lastReward=reward
+            end
+            log(ticket.heist .. " payout confirmed: $" .. tostring(reward))
+            pendingReceipt=nil
+            requestSave()
+        elseif now-ticket.clearedAt>30 then
+            local heistState=ledger.states[ticket.heist]
+            if heistState and heistState.generation==ticket.generation then heistState.result="Unconfirmed" end
+            log(ticket.heist .. ": payout was not verified; earnings unchanged")
+            pendingReceipt=nil
+        end
+    elseif now-ticket.at>CONFIG.HEIST_SECONDS+30 then pendingReceipt=nil end
+end
+
+local function fullMessage(d)
+    d=d or currentDefinition
+    local carrying,amount=bag()
+    ctl.BagFull=false
+    if not d or not carrying or amount<=0 then return false end
+    local title=child(cachedLoot,"CashStolen")
+    local kind=title and tostring(title.Text) or ""
+    if kind=="Robbery Success!" then return false end
+    local kinds={Bank="Cash Reward",Casino="Cash Reward",Club="Cash Reward",Mall="Cash Reward",Jewelry="Diamonds",Pyramid="Treasure",Plane="Weapons",Ship="Gold"}
+    local ready=false
+    if d.name=="Train" then
+        if not ({["Cash Reward"]=true,Gold=true,Intel=true,Diamonds=true})[kind] then return false end
+        local st=ledger.states.Train
+        local claimed=0
+        for _ in pairs(st and st.claimedSources or {}) do claimed=claimed+1 end
+        local total=st and st.expectedSources or 0
+        local expected=st and st.expectedValueCents or 0
+        local worth=math.floor(bagWorth()*100+.5)
+        ready=total>0 and claimed==total and expected>0 and worth>=expected
+        ctl.BagLimit=expected>0 and expected/100 or nil
+        if ready and pendingReceipt then
+            pendingReceipt.capacityValueCents=expected
+            pendingReceipt.sourceCount=total
+        end
+    else
+        local capacity=d.capacity
+        ctl.BagLimit=capacity
+        ready=finite(capacity) and capacity>0 and kind==kinds[d.name] and amount>=capacity
+    end
+    ctl.BagFull=ready==true
+    if ready and pendingReceipt then
+        if not pendingReceipt.fullConfirmed then requestSave() end
+        pendingReceipt.fullConfirmed=true
+        pendingReceipt.capacityNative=d.capacity
+    end
+    return ready==true
+end
+
+local labels={
+    ClubDiamond="Steal",MoneyStack="Steal",Trayy="Open",TreasurePyramid="Steal",PlaneCrate="Pry Open",PlaneButton="Push Button",HackComputer="Hack",HackKeypad="Hack",HackKeyPad="Hack",
+    MallClothing="Steal Clothing",MallClothingRack="Steal Clothing",MallPhone="Steal Phone",MallLaptop="Steal Laptop",MallCashRegister="Smash Cash Register",MallGate="Lockpick Gate",
+    TrainHatch="Open",TrainDoor="Open",Safe="Open",CashTrain="Steal",ComputerTrain="Hack",GoldTrain="Steal",DiamondTrain="Steal",
+}
+
+local function promptFor(target, name)
+    local popup=cachedPopup
+    if not popup or not popup.Parent then return nil end
+    local label=child(popup,"Action")
+    local text=label and label.Text
+    if labels[name] and text~=labels[name] then return nil end
+    if not text or text=="Arrest" or text=="Eject" or text=="Pickpocket" then return nil end
+    local adornee=popup.Adornee
+    if adornee and adornee.Address and adornee.Address~=target.Address then return nil end
+    if distance(root.Position,target.Position)>6.5 then return nil end
+    return popup.Address
+end
+
+local function settleTarget(target,d)
+    local started=activeClock()
+    while valid() and usable(target,d) and distance(root.Position,target.Position)>5.8 do
+        if activeClock()-started>1.5 or not waitFor(.025) then return false end
+    end
+    return valid() and usable(target,d) and distance(root.Position,target.Position)<=5.8
+end
+
+local offsets={{0,2,0},{3,1,0},{-3,1,0},{0,1,3},{0,1,-3},{0,4,0}}
+
+local function interact(target, seconds, d)
+    if not usable(target,d) then return false end
+    local name=target.Name
+    local looting=d.loot and d.loot[name]
+    if looting and fullMessage(d) then return true end
+    release()
+    state("Approaching " .. name)
+    local owner=child(target,name) or target:FindFirstChildOfClass("Script")
+    local event=child(owner,"Event")
+    if event and event.ClassName=="RemoteEvent" then
+        local offset=Vector3.new(0,2,0)
+        if not moveTo(target.Position+offset,target,offset) then return false end
+        state("Collecting "..name)
+        local mall=d.name=="Mall"
+        local hold=mall and seconds/3+.05 or seconds+.15
+        beginHold(name,hold)
+        if not waitFor(hold) then return false end
+        if not settleTarget(target,d) then return false end
+        local before=bagWorth()
+        local ok=pcall(function() event:FireServer() end)
+        if not ok then return false end
+        if not mall then return waitFor(1.5) end
+        local sent=activeClock()
+        while activeClock()-sent<1.5 do
+            if looting and bagWorth()>before+.5 then ctl.HoldName=nil; return true end
+            if not looting and (not usable(target,d) or target.Name~=name) then ctl.HoldName=nil; return true end
+            if not waitFor(.05) then return false end
+        end
+        ctl.HoldName=nil
+        return true
+    end
+    for _, offset in ipairs(offsets) do
+        local p=target.Position
+        local destination=Vector3.new(p.X+offset[1],p.Y+offset[2],p.Z+offset[3])
+        local offsetVector=Vector3.new(offset[1],offset[2],offset[3])
+        if not moveTo(destination,target,offsetVector) or not waitFor(.35) then return false end
+        local token=promptFor(target,name)
+        if token then
+            if looting and fullMessage(d) then return true end
+            while valid() and not isrbxactive() do
+                state("Focus Roblox to continue")
+                if not waitFor(.2) then return false end
+            end
+            state("Holding E: " .. name)
+            beginHold(name,seconds+.6)
+            pcall(keyrelease,69)
+            if not waitFor(.15) then return false end
+            keypress(69)
+            holding=true
+            local started=os.clock()
+            while valid() and os.clock()-started<seconds+.6 do
+                if looting and fullMessage(d) then release(); return true end
+                if not holding then return false end
+                if not isrbxactive() then release(); return false end
+                if target.Name~=name or not target.Parent then break end
+                if os.clock()-started>.3 and promptFor(target,name)~=token then break end
+                if not waitFor(.05) then release(); return false end
+            end
+            release()
+            state("Checking " .. name)
+            return waitFor(1.25)
+        end
+    end
+    if name=="HackComputer" or name=="HackKeyPad" or name=="HackKeypad" then
+        local owner=child(target,name)
+        local event=child(owner,"Event")
+        local popupLabel=child(cachedPopup,"Action")
+        local action=popupLabel and popupLabel.Text
+        if event and event.ClassName=="RemoteEvent" and (not action or action=="Hack") then
+            while valid() and not isrbxactive() do
+                state("Focus Roblox to continue")
+                if not waitFor(.2) then return false end
+            end
+            state("Holding E: " .. name)
+            pcall(keyrelease,69)
+            if not waitFor(.15) then return false end
+            keypress(69)
+            holding=true
+            local heldAt=os.clock()
+            while valid() and os.clock()-heldAt<seconds+.5 do
+                if not isrbxactive() then release(); return false end
+                if not waitFor(.05) then release(); return false end
+            end
+            release()
+            if valid() and target.Parent and target.Name==name then
+                local ok=pcall(function() event:FireServer() end)
+                if not ok then return false end
+            end
+            return waitFor(1.25)
+        end
+    end
+    log("No matching E prompt: " .. name)
+    return false
+end
+
+local function nearest(items, seen)
+    local best, length=nil,math.huge
+    for _, v in ipairs(items) do
+        if usable(v,currentDefinition) and not seen[tostring(v.Address)] then
+            local d=distance(root.Position,v.Position)
+            if d<length then best,length=v,d end
+        end
+    end
+    return best
+end
+
+
+local function collectTrain(d)
+    local remote=child(game:GetService("ReplicatedStorage"),"RemoteEvent")
+    if not remote or remote.ClassName~="RemoteEvent" then return false end
+    if d.trainGeneration~=currentGeneration then
+        local st=ledger.states[d.name]
+        local identity=tostring(base(d).Address)
+        d.trainGeneration=currentGeneration; d.trainSources=scan(d,d.loot)
+        d.trainClaimed=st.sourceIdentity==identity and type(st.claimedSources)=="table" and st.claimedSources or {}
+        st.sourceIdentity=identity; st.claimedSources=d.trainClaimed
+        st.expectedSources=st.expectedSources or #d.trainSources
+        st.expectedValueCents=st.expectedValueCents or math.floor(bagWorth()*100+.5)
+        requestSave()
+    end
+    local attempts,done={},{}
+    for id,value in pairs(d.trainClaimed) do done[id]=value end
+    local sources=d.trainSources
+    local total=ledger.states[d.name].expectedSources or #sources
+    local count=0; for _ in pairs(d.trainClaimed) do count=count+1 end
+    ctl.TrainCollected,ctl.TrainTotal=count,total
+    local started=activeClock()
+    local exhaustedRounds=0
+    while valid() and activeClock()-started<CONFIG.COLLECTION_SECONDS do
+        if fullMessage(d) then state("Bag full"); return true end
+        local items={}
+        for _,v in ipairs(sources) do if usable(v,d) then items[#items+1]=v end end
+        local target=nearest(items,done)
+        if not target then
+            exhaustedRounds=exhaustedRounds+1
+            if exhaustedRounds>=3 then break end
+            if not waitFor(1) then return false end
+        else
+            exhaustedRounds=0
+            local id=tostring(target.Address)
+            local name=target.Name
+            attempts[id]=(attempts[id] or 0)+1
+            -- Follow a live loot part from first approach to final acknowledgement.
+            -- No static train coordinates and no generic popup target selection.
+            local offset=Vector3.new(0,3.4,0)
+            state("Following Train: "..name)
+            if not moveTo(target.Position+offset,target,offset) then
+                ctl.CollectionIncomplete=true; log("Train approach did not settle; capacity remains unconfirmed"); return false
+            end
+            local before=bagWorth()
+            local heldAt=activeClock()
+            state("Collecting Train: "..name)
+            beginHold(name,d.loot[name]+.2)
+            while valid() and activeClock()-heldAt<d.loot[name]+.2 do
+                if not usable(target,d) or target.Name~=name then break end
+                if not waitFor(.1) then return false end
+            end
+            if not valid() then return false end
+            if usable(target,d) and target.Name==name and settleTarget(target,d) then
+                local sent,err=pcall(function() remote:FireServer(name) end)
+                if not sent then log("Train request failed: "..tostring(err)); return false end
+                -- HUD amounts animate after the server response. Compare money value,
+                -- not counts whose units change between cash, gold and diamonds.
+                if not waitFor(1.6) then return false end
+                local after=bagWorth()
+                if after>before+.5 then
+                    done[id]=true
+                    d.trainClaimed[id]=true
+                    ctl.TrainCollected=ctl.TrainCollected+1
+                    local st=ledger.states.Train
+                    st.expectedValueCents=(st.expectedValueCents or 0)+math.floor(after*100+.5)-math.floor(before*100+.5)
+                    requestSave(); saveSettings(true)
+                    log("Train "..name..": confirmed bag value $"..tostring(math.floor(after+.5)))
+                elseif fullMessage(d) then return true
+                elseif attempts[id]>=3 then
+                    done[id]=true
+                    ctl.LastBlocked="Train loot did not increase bag: "..name
+                end
+            else done[id]=true end
+        end
+    end
+    if total>0 and ctl.TrainCollected==total and fullMessage(d) then
+        ctl.BagFull=true
+        ctl.BagLimit=bagWorth()
+        if pendingReceipt then
+            pendingReceipt.fullConfirmed=true; pendingReceipt.capacity=bagWorth()
+            pendingReceipt.sources=total; requestSave()
+        end
+        state("Train cleared: "..tostring(total).."/"..tostring(total).." loot sources")
+        return true
+    end
+    ctl.CollectionIncomplete=not fullMessage(d)
+    if ctl.CollectionIncomplete then log("Train source collection incomplete; retaining bag") end
+    return not ctl.CollectionIncomplete
+end
+
+local function portal(core, inside)
+    if not core or not alive() then return false end
+    portalExpected,portalPosition,portalTransferred=inside,nil,false
+    local p=core.Position
+    if not moveTo(p,core,zeroVelocity) then
+        portalExpected,portalPosition,portalTransferred=nil,nil,nil
+        return false
+    end
+    if not checkPortal() and not moveTo(core.Position,core,zeroVelocity) then
+        portalExpected,portalPosition,portalTransferred=nil,nil,nil
+        return false
+    end
+    release()
+    goal,followPart,followOffset=nil,nil,nil
+    local started=os.clock()
+    while valid() and os.clock()-started<5 do
+        if not waitFor(.1) then
+            portalExpected,portalPosition,portalTransferred=nil,nil,nil
+            return false
+        end
+        if checkPortal() then
+            goal=portalPosition or root.Position
+            portalExpected,portalPosition,portalTransferred=nil,nil,nil
+            return true
+        end
+    end
+    goal=root.Position
+    portalExpected,portalPosition,portalTransferred=nil,nil,nil
+    return false
+end
+
+local function leaveInterior()
+    if not alive() or root.Position.Y<5000 then return true end
+    state("Exiting heist interior before switching")
+    local pyramid=child(child(child(workspace,"Pyramid"),"Tele"),"Core2")
+    local door=child(child(child(workspace,"CargoPlaneInterior"),"Parts"),"ExitDoor")
+    local plane=child(door,"PlaneExit")
+    local exit
+    local exits={}
+    if plane then exits[#exits+1]=plane end
+    if pyramid then exits[#exits+1]=pyramid end
+    for _,v in ipairs(exits) do
+        if v and v.Position and v.Position.Y>5000 and (not exit or distance(root.Position,v.Position)<distance(root.Position,exit.Position)) then exit=v end
+    end
+    if not exit then return false end
+    return portal(exit,false)
+end
+
+local function entry(d)
+    local b=base(d)
+    if not b then return false end
+    if d.name=="Plane" then
+        if root.Position.Y>5000 then d.inside=true
+        else
+            state("Boarding Cargo Plane")
+            d.inside=portal(child(b,"Tele1"),true)
+            if not d.inside then log("Cargo Plane boarding did not transfer the character"); return false end
+        end
+        if not waitFor(1) then return false end
+    end
+    if d.name=="Pyramid" then
+        if root.Position.Y>5000 then d.inside=true
+        else
+            state("Entering Pyramid portal")
+            d.inside=portal(child(child(b,"Tele"),"Core1"),true)
+            if not d.inside then log("Pyramid entrance did not transfer the character"); return false end
+        end
+    end
+    local touch=child(b,"TouchStart")
+    if usable(touch,d) then
+        local p=touch.Position
+        if not travel(Vector3.new(p.X,p.Y+1,p.Z)) then return false end
+        if not waitFor(1) then return false end
+    end
+    if d.name=="Bank" then return travel(Vector3.new(705.61,106.37,543.62)) end
+    if d.name=="Casino" then
+        local openFlag
+        local essentials=child(b,"EssentialParts")
+        if essentials then
+            for _,v in ipairs(essentials:GetDescendants()) do
+                if v.Name=="Open" and v.ClassName=="BoolValue" then openFlag=v; break end
+            end
+        end
+        local computers=scan(d,{HackComputer=true})
+        if #computers>0 and (not openFlag or not openFlag.Value) then
+            local p=computers[1].Position
+            if not travel(Vector3.new(p.X,p.Y+2,p.Z)) then return false end
+            if not interact(computers[1],10,d) then return false end
+        end
+        if openFlag and not openFlag.Value then
+            state("Waiting for Casino vault")
+            local started=os.clock()
+            while valid() and not openFlag.Value and os.clock()-started<12 do
+                if not waitFor(.2) then return false end
+            end
+            if not openFlag.Value then log("Casino vault did not open"); return false end
+        end
+    end
+    if d.name=="Ship" then
+        if not shipReady(b) then return false end
+        local t=child(b,"GetMoney")
+        return t and moveTo(t.Position+Vector3.new(0,2,0),t,Vector3.new(0,2,0)) or false
+    end
+    local candidates=scan(d,d.loot or {CashGiver=true,GetMoney=true,JewelBox=true})
+    local target=nearest(candidates,{})
+    if not target then return false end
+    local p=target.Position
+    return travel(Vector3.new(p.X,p.Y+2,p.Z))
+end
+
+local function setup(d)
+    if not d.setup then return true end
+    local items=scan(d,d.setup)
+    if d.name=="Plane" then
+        local order={HackKeypad=1,PlaneButton=2}
+        table.sort(items,function(a,b) return (order[a.Name] or 9)<(order[b.Name] or 9) end)
+    end
+    local seen={}
+    while valid() do
+        local target
+        if d.name=="Plane" then
+            for _,v in ipairs(items) do if not seen[tostring(v.Address)] then target=v; break end end
+        else target=nearest(items,seen) end
+        if not target then break end
+        seen[tostring(target.Address)]=true
+        local hold=d.setup[target.Name]
+        local open=target.Parent and child(target.Parent,"Open")
+        local done=open and open.ClassName=="BoolValue" and open.Value==true
+        if not done and not interact(target,hold,d) and valid() and usable(target,d) and d.setup[target.Name] then interact(target,hold,d) end
+        if not valid() then return false end
+    end
+    return valid()
+end
+
+local function collectItems(d)
+    if d.name=="Plane" then
+        local tool=child(LP.Character,"Crowbar") or child(LP:FindFirstChildOfClass("Backpack"),"Crowbar")
+        if not tool then
+            local pickup=child(child(workspace,"ObjectSelection"),"Crowbar")
+            local owner=child(child(pickup,"Crowbar"),"Crowbar")
+            local event=child(owner,"Event")
+            if not event or event.ClassName~="RemoteEvent" then log("Plane crowbar unavailable"); return false end
+            local ok=pcall(function() event:FireServer() end)
+            if not ok or not waitFor(1.25) then return false end
+        end
+    end
+    local seen={}
+    local attempts={}
+    local rounds=0
+    local changedAt=os.clock()
+    local _,lastAmount=bag()
+    local started=os.clock()
+    while valid() and os.clock()-started<CONFIG.COLLECTION_SECONDS do
+        if fullMessage() then state("Bag full"); return true end
+        local items=scan(d,d.loot)
+        local target=nearest(items,seen)
+        if not target then
+            local carrying=bag()
+            if not carrying or #items==0 then break end
+            if fullMessage(d) then return true end
+            rounds=rounds+1
+            seen,attempts={},{}
+            if not waitFor(1.5) then return false end
+            target=nearest(items,seen)
+            if not target then break end
+        end
+        local address=tostring(target.Address)
+        attempts[address]=(attempts[address] or 0)+1
+        local interacted=interact(target,d.loot[target.Name],d)
+        if interacted or attempts[address]>=2 then seen[address]=true end
+        local carrying,amount=bag()
+        if amount>lastAmount then lastAmount=amount; changedAt=os.clock(); log("Bag: " .. tostring(amount)) end
+        if carrying and os.clock()-changedAt>15 then
+            if fullMessage(d) then return true end
+            ctl.CollectionIncomplete=true; return false
+        end
+        if not waitFor(.1) then break end
+    end
+    return valid()
+end
+
+local function collectMall(d)
+    local mall=base(d)
+    local stores,slots=child(mall,"Stores"),child(mall,"Slots")
+    if not stores or not slots then return false end
+    local record=ledger.states.Mall
+    record.mallClaimed=record.mallClaimed or {}
+    record.mallExamined=record.mallExamined or {}
+    local rooms={}
+    for _,store in ipairs(stores:GetChildren()) do
+        local anchor=store.PrimaryPart
+        if usable(anchor,d) then
+            local best,match=nil,math.huge
+            for _,slot in ipairs(slots:GetChildren()) do
+                local r=child(slot,"Root")
+                if usable(r,d) then
+                    local length=distance(anchor.Position,r.Position)
+                    if length<match then best,match=slot,length end
+                end
+            end
+            if best and match<2 then rooms[#rooms+1]={store=store,slot=best,anchor=anchor} end
+        end
+    end
+    ctl.MallRooms=#rooms; ctl.MallRoomIndex=0
+    while valid() and #rooms>0 do
+        if fullMessage(d) then return true end
+        local chosen,length=1,math.huge
+        for i,room in ipairs(rooms) do
+            local dist=distance(root.Position,room.anchor.Position)
+            if dist<length then chosen,length=i,dist end
+        end
+        local room=table.remove(rooms,chosen)
+        local gate=child(child(room.slot,"MallGate"),"MallGate")
+        ctl.MallRoom=room.store.Name; ctl.MallRoomIndex=ctl.MallRoomIndex+1
+        local opened=true
+        if usable(gate,d) then
+            state("Mall: lockpicking "..room.store.Name)
+            local p=gate.Position
+            if not travel(p+Vector3.new(0,2,0)) then return false end
+            opened=interact(gate,10,d)
+            if not valid() then return false end
+        end
+        if opened then
+            state("Mall: stealing inside "..room.store.Name)
+            local targets={}
+            for _,v in ipairs(room.store:GetDescendants()) do
+                if d.loot[v.Name] and usable(v,d) then
+                    local owner=child(v,v.Name) or v:FindFirstChildOfClass("Script")
+                    local event=child(owner,"Event")
+                    if event and event.ClassName=="RemoteEvent" then targets[#targets+1]=v end
+                end
+            end
+            local visited=record.mallExamined
+            while valid() do
+                if fullMessage(d) then return true end
+                local target,rank,nearestDistance=nil,math.huge,math.huge
+                local order={MallCashRegister=1,MallLaptop=2,MallPhone=3,MallClothingRack=4,MallClothing=5}
+                for _,v in ipairs(targets) do
+                    if usable(v,d) and not visited[tostring(v.Address)] then
+                        local priority=order[v.Name] or 10
+                        local dist=distance(root.Position,v.Position)
+                        if priority<rank or priority==rank and dist<nearestDistance then target,rank,nearestDistance=v,priority,dist end
+                    end
+                end
+                if not target then break end
+                local id=tostring(target.Address)
+                local before=bagWorth()
+                for attempt=1,1 do
+                    if not usable(target,d) or not d.loot[target.Name] then break end
+                    interact(target,d.loot[target.Name],d)
+                    if not valid() then return false end
+                    if fullMessage(d) then return true end
+                    if bagWorth()>before+.5 then
+                        record.mallClaimed[id]=true; requestSave(); break
+                    end
+                end
+                visited[id]=true
+            end
+        end
+    end
+    ctl.CollectionIncomplete=not fullMessage(d)
+    return not ctl.CollectionIncomplete
+end
+
+local function collectVolume(d)
+    local points=scan(d,{CashGiver=true,GetMoney=true})
+    local visited={}
+    local function offsetFor(target) return 2 end
+    if d.name=="Bank" and #points==0 then
+        if not moveTo(Vector3.new(734,109,545)) then return false end
+    elseif #points>0 then
+        local target=nearest(points,{})
+        visited[tostring(target.Address)]=true
+        local p=target.Position
+        local height=offsetFor(target)
+        if not moveTo(Vector3.new(p.X,p.Y+height,p.Z),target,Vector3.new(0,height,0)) then return false end
+    else return false end
+    state("Collecting " .. d.name .. " cash")
+    local began,changedAt,lastAmount=os.clock(),os.clock(),0
+    while valid() and os.clock()-began<CONFIG.COLLECTION_SECONDS do
+        local carrying,amount=bag()
+        if amount>lastAmount then
+            lastAmount=amount; changedAt=os.clock()
+            log("Bag: " .. tostring(amount))
+        end
+        if fullMessage() then state("Bag full"); return true end
+        if carrying and lastAmount>0 and os.clock()-changedAt>10 then
+            local target=nearest(points,visited)
+            if target then
+                visited[tostring(target.Address)]=true
+                if not moveTo(target.Position+Vector3.new(0,2,0),target,Vector3.new(0,2,0)) then return false end
+                changedAt=os.clock()
+            else
+                ctl.CollectionIncomplete=true
+                log("Collection stalled without a full-bag confirmation")
+                return false
+            end
+        end
+        if (not carrying or lastAmount==0) and os.clock()-changedAt>8 then
+            local target=nearest(points,visited)
+            if not target then return false end
+            visited[tostring(target.Address)]=true
+            local p=target.Position
+            local height=offsetFor(target)
+            if not moveTo(Vector3.new(p.X,p.Y+height,p.Z),target,Vector3.new(0,height,0)) then return false end
+            changedAt=os.clock()
+        end
+        if not waitFor(.2) then return false end
+    end
+    return valid()
+end
+
+local function emptyHands()
+    local char=LP.Character
+    if not char then return false end
+    for _,tool in ipairs(char:GetChildren()) do
+        if tool.ClassName=="Tool" and tool.Name~="Duffel Bag" then
+            local bar=child(child(child(LP,"PlayerGui"),"MainGUI"),"Hotbar")
+            local slots=child(bar,"Backpack")
+            local digit
+            if slots then
+                for _,slot in ipairs(slots:GetChildren()) do
+                    local v=child(slot,"Tool")
+                    local value=v and v.Value
+                    if value and value.Address==tool.Address then digit=tonumber(slot.Name); break end
+                end
+            end
+            if digit and digit>=0 and digit<=9 and isrbxactive() then
+                heldToolKey=48+digit
+                keypress(heldToolKey)
+                local ok=waitFor(.12)
+                keyrelease(48+digit)
+                heldToolKey=nil
+                if not ok or not waitFor(.25) then return false end
+            end
+            if tool.Parent and tool.Parent.Address==char.Address then
+                local backpack=LP:FindFirstChildOfClass("Backpack")
+                if not backpack then return false end
+                local ok=pcall(function() tool.Parent=backpack end)
+                if not ok then return false end
+            end
+        end
+    end
+    return true
+end
+
+local function collectJewelry(d)
+    if not emptyHands() then return false end
+    local b=base(d)
+    if not b then return false end
+    local vent=child(child(child(b,"EssentialParts"),"JewelryVent"),"Vent")
+    if not usable(vent,d) then log("Jewelry entry vent unavailable"); return false end
+    local needsEntry=d.entryGeneration~=currentGeneration or d.entryEpoch~=characterEpoch
+    local p=vent.Position
+    if needsEntry then
+    state("Stepping on Jewelry entry vent")
+    -- Physically cross the grate from above so its server touch handler fires.
+    -- Do this before selecting cases, even when another player opened it.
+    if not travel(Vector3.new(p.X,p.Y+4,p.Z)) then return false end
+    if not moveTo(Vector3.new(p.X,p.Y+2,p.Z)) or not waitFor(.4) then return false end
+    if not moveTo(Vector3.new(p.X,p.Y-3,p.Z)) or not waitFor(1) then return false end
+    ctl.JewelryEntryGeneration=currentGeneration
+    d.entryGeneration=currentGeneration; d.entryEpoch=characterEpoch
+    log("Jewelry entry vent crossed")
+    end
+    state("Leaving Jewelry vent for display floor")
+    if needsEntry and not moveTo(Vector3.new(p.X,36,p.Z)) then return false end
+    lastHealth=alive() and humanoid.Health or nil
+    local targets={}
+    for _,v in ipairs(b:GetDescendants()) do
+        if usable(v,d) and v.Transparency<1 then
+            local manager=child(v.Parent,"JewelryManager")
+            local event=child(manager,"Event")
+            if event and event.ClassName=="RemoteEvent" then
+                targets[#targets+1]={part=v,event=event,argument=v}
+            else
+                local owner=child(v.Parent,"CashDestructible") or child(v.Parent and v.Parent.Parent,"CashDestructible")
+                local e=child(owner,"Event")
+                if e and e.ClassName=="RemoteEvent" then targets[#targets+1]={part=v,event=e,argument=1,special=true} end
+            end
+        end
+    end
+    -- Include large destructible valuables before standard cases.
+    table.sort(targets,function(a,b)
+        if a.special~=b.special then return a.special==true end
+        return a.part.Size.Magnitude>b.part.Size.Magnitude
+    end)
+    local started=activeClock()
+    for _,t in ipairs(targets) do
+        if not valid() then return false end
+        if fullMessage(d) then return true end
+        if activeClock()-started>CONFIG.COLLECTION_SECONDS then break end
+        local v=t.part
+        if usable(v,d) and v.Transparency<1 then
+            -- Keep the avatar beneath floor-height beams and out of the cases.
+            local offset=Vector3.new(0,4.5,0)
+            local p=v.Position+offset
+            if not segmentHazard(p,p) and not threatAt(p,14) and moveTo(p) then
+                for attempt=1,3 do
+                    if not usable(v,d) or v.Transparency>=1 then break end
+                    local before=bagWorth()
+                    state(t.special and "Collecting Jewelry valuable" or "Collecting Jewelry case")
+                    beginHold("Jewelry case",1.2,"F")
+                    local ok=pcall(function() t.event:FireServer(t.argument) end)
+                    if not ok or not waitFor(1.2) then break end
+                    if bagWorth()>before+.5 then log("Jewelry bag value: $"..tostring(math.floor(bagWorth()+.5))) end
+                    if fullMessage(d) then return true end
+                end
+            end
+        end
+    end
+    ctl.CollectionIncomplete=not fullMessage(d)
+    return not ctl.CollectionIncomplete
+end
+
+local function canDeliver(d)
+    if not d then return false end
+    if fullMessage(d) then return true end
+    local carrying,amount=bag()
+    local ticket=pendingReceipt
+    if not carrying or amount<=0 or not ticket or not ticket.seenBag or ticket.heist~=d.name then return false end
+    if ticket.closedCashout==true then return true end
+    local st=ledger.states[d.name]
+    if not st then return false end
+    local closed=ticket.closedDuringRun==true or st.closedGeneration==ticket.generation
+    if d.status and st.generation==ticket.generation and (ticket.startedOpen or st.attempted==ticket.generation) then
+        local folder=child(game:GetService("ReplicatedStorage"),"HeistStatus")
+        local locked=child(child(folder,d.status),"Locked")
+        closed=closed or locked~=nil and locked.Value==true
+    end
+    if not closed then return false end
+    ticket.closedCashout=true; requestSave()
+    return true
+end
+
+local function deliver()
+    local carrying,amount=bag()
+    if not carrying then return true end
+    if not pendingReceipt then armReceipt(currentDefinition) end
+    if not canDeliver(currentDefinition) then
+        ctl.CollectionIncomplete=true
+        log("Bag capacity is not confirmed; keeping the bag instead of delivering a partial load")
+        return false
+    end
+    ctl.Delivering=true; ctl.DeliveryBagCleared=false
+    if abortReason=="Heist closed" then abortReason=nil end
+    if not waitFor(.35) or not canDeliver(currentDefinition) then ctl.Delivering=false; return false end
+    state((pendingReceipt and pendingReceipt.closedCashout and "Heist closed; delivering collected bag: " or "Delivering full bag: ") .. tostring(amount))
+    if root.Position.Y>5000 then
+        local planeButton=child(child(workspace,"ObjectSelection"),"PlaneButton")
+        planeButton=child(planeButton,"PlaneButton")
+        local pyramidExit=child(child(child(workspace,"Pyramid"),"Tele"),"Core2")
+        local inPlane=currentDefinition and currentDefinition.name=="Plane"
+        if not inPlane and planeButton and pyramidExit then inPlane=distance(root.Position,planeButton.Position)<distance(root.Position,pyramidExit.Position) end
+        local exit=pyramidExit
+        if inPlane then
+            local door=child(child(child(workspace,"CargoPlaneInterior"),"Parts"),"ExitDoor")
+            exit=child(door,"PlaneExit")
+            if not exit or exit.Position.Y<5000 then
+                if planeButton then interact(planeButton,.5,{name="Plane",inside=true}) end
+                waitFor(2)
+                exit=child(door,"PlaneExit")
+            end
+        end
+        if not exit or exit.Position.Y<5000 or not portal(exit,false) then
+            log("Heist exit portal did not transfer the character")
+            ctl.Delivering=false
+            return false
+        end
+    end
+    local before=cash()
+    local destination=child(child(workspace,"CriminalBase2"),"TouchEnd")
+    if not usable(destination) then log("Delivery trigger unavailable; preserving bag"); return false end
+    local p=destination.Position
+    if distance(root.Position,p)<12 then
+        if not moveTo(Vector3.new(p.X,p.Y+10,p.Z)) or not waitFor(.35) then return false end
+    end
+    local staging=p+Vector3.new(0,destination.Size.Y/2+12,0)
+    if not travel(staging) then return false end
+    if not canDeliver(currentDefinition) then
+        goal=staging; followPart,followOffset=nil,nil; ctl.Delivering=false
+        state("Below capacity; delivery blocked")
+        return false
+    end
+    if pendingReceipt then
+        pendingReceipt.wasFullAtDelivery=fullMessage(currentDefinition)
+        pendingReceipt.verifiedDelivery=true
+        pendingReceipt.deliveryAmount=select(2,bag())
+        requestSave()
+    end
+    if not moveTo(Vector3.new(p.X,p.Y+2,p.Z)) then return false end
+    local began=os.clock()
+    while valid() and os.clock()-began<12 do
+        carrying=bag()
+        local after=cash()
+        if not carrying then
+            local clearedAt=os.clock()
+            local reward
+            while valid() and os.clock()-clearedAt<12 do
+                local reason=child(cachedLoot,"CashStolen")
+                local amountLabel=child(cachedLoot,"Amount")
+                if reason and reason.Text=="Robbery Success!" and amountLabel then
+                    reward=tonumber((string.gsub(tostring(amountLabel.Text),"[^%d%.]","")))
+                    if reward and reward>0 then break end
+                end
+                if not waitFor(.15) then return false end
+                after=cash()
+            end
+            if reward and reward>0 then
+                monitorMoney()
+                ctl.Delivering=false
+                return true
+            end
+            if before and after and after>before then
+                log("Bag delivered and balance updated; reward notification unavailable")
+                return true
+            end
+            log("Bag cleared without a confirmed cash increase")
+            return false
+        end
+        if not waitFor(.2) then return false end
+    end
+    log("Delivery was not confirmed; preserving bag")
+    return false
+end
+
+
+
+local function queueRecovery(d,reason)
+    local st=d and ledger.states[d.name]
+    if not st or st.fullConfirmed and st.paidGeneration==st.generation then return false end
+    ctl.InterruptedHeist=d.name
+    if reason=="Heist closed" or not st.open then st.result="Interrupted"; return false end
+    st.retries=(st.retries or 0)+1
+    if d.name=="Mall" then
+        for id in pairs(st.mallExamined or {}) do
+            if not (st.mallClaimed and st.mallClaimed[id]) then st.mallExamined[id]=nil end
+        end
+    end
+    ctl.InterruptedHeist=d.name
+    st.attempted=nil; st.result="Retry queued"; st.retryAfter=os.clock()+math.min(30,4+st.retries*2)
+    requestSave(); return true
+end
+
+ctl.RetryHeist=function(name)
+    name=name or ctl.InterruptedHeist or ctl.Heist
+    if not name then
+        for _,d in ipairs(definitions) do
+            local st=ledger.states[d.name]
+            if st and (st.result=="Incomplete" or st.result=="Interrupted" or st.result=="Partial payout" or st.result=="Receipt only") then name=d.name; break end
+        end
+    end
+    local st=name and ledger.states[name]
+    if not st or st.fullConfirmed and st.paidGeneration==st.generation then return false end
+    if bag() and pendingReceipt and pendingReceipt.heist~=name then return false end
+    st.attempted=nil; st.retries=0; st.retryAfter=nil; st.result="Retry queued"
+    ctl.NextHeist=name; ctl.InterruptedHeist=name
+    if ctl.Paused then ctl.Toggle() end
+    requestSave(); return true
+end
+
+
+
+local function continueBag(d)
+    if not d or not ledger.states[d.name] or not ledger.states[d.name].open then return false end
+    currentGeneration=ledger.states[d.name].generation
+    ledger.states[d.name].result="In Progress"
+    ledger.states[d.name].attempted=currentGeneration
+    ctl.Heist=d.name; ctl.BagWaitingFor=nil
+    if pendingReceipt then pendingReceipt.generation=currentGeneration; requestSave() end
+    deadline=os.clock()+CONFIG.HEIST_SECONDS
+    if d.name=="Train" then collectTrain(d)
+    elseif d.name=="Mall" then collectMall(d)
+    elseif d.kind=="jewelry" then collectJewelry(d)
+    elseif d.kind=="volume" then collectVolume(d)
+    else collectItems(d) end
+    deadline=nil; release()
+    return fullMessage(d)
+end
+
+local function buildRobberyUI()
+    assert(type(Drawing)=="table","Matcha Drawing is unavailable")
+    local objects,elements,buttons={},{},{}
+    local panel={w=560,h=806,x=40,y=80,scale=1,zoom=finite(layout.zoom) and layout.zoom or 1,
+        tab=math.max(1,math.min(4,math.floor(tonumber(layout.tab) or 1))),visible=true,progress=0,tabOpacity=1}
+    local accent=Color3.fromRGB(77,224,191)
+    local white=Color3.fromRGB(235,241,250)
+    local muted=Color3.fromRGB(146,161,183)
+    local red=Color3.fromRGB(245,126,145)
+    local amber=Color3.fromRGB(243,195,113)
+    local navy=Color3.fromRGB(13,18,28)
+    local card=Color3.fromRGB(23,32,46)
+    local hover=Color3.fromRGB(35,48,65)
+    local selected=Color3.fromRGB(24,68,61)
+    local mouse=LP:GetMouse()
+    local connection,drag,resizing,binding
+    local previousDown,previousPanelKey=false,false
+    local rawMouseDown,queuedClick=false,nil
+    local lastFrame,lastRender,lastFit,lastPanelToggle=os.clock(),0,0,0
+    local viewportW,viewportH=1920,1080
+    local group=nil
+    local function make(kind,props,x,y)
+        local raw=Drawing.new(kind)
+        raw.Visible=false
+        objects[#objects+1]=raw
+        local values={Visible=false,Transparency=1,ZIndex=60+#objects}
+        for k,v in pairs(props) do values[k]=v end
+        local proxy=setmetatable({}, {
+            __index=function(_,key) return values[key] end,
+            __newindex=function(_,key,value) values[key]=value end,
+        })
+        local size=kind~="Text" and props.Size
+        elements[#elements+1]={raw=raw,values=values,cache={Visible=false},kind=kind,x=x,y=y,
+            w=size and size.X,h=size and size.Y,font=kind=="Text" and props.Size,radius=props.Radius,group=group}
+        return proxy
+    end
+    local function box(x,y,w,h,color,radius)
+        local parts={}
+        local r=math.min(radius or 8,w/2,h/2)
+        local function square(a,b,c,d)
+            parts[#parts+1]=make("Square",{Size=Vector2.new(c,d),Filled=true,Color=color},a,b)
+        end
+        if r<=0 then square(x,y,w,h)
+        else
+            square(x+r,y,w-2*r,h)
+            square(x,y+r,w,h-2*r)
+            for _,p in ipairs({{x+r,y+r},{x+w-r,y+r},{x+r,y+h-r},{x+w-r,y+h-r}}) do
+                parts[#parts+1]=make("Circle",{Radius=r,NumSides=28,Filled=true,Color=color},p[1],p[2])
+            end
+        end
+        local props={Visible=true,Color=color}
+        return setmetatable({}, {
+            __index=function(_,k) return props[k] end,
+            __newindex=function(_,k,v) props[k]=v; for _,d in ipairs(parts) do d[k]=v end end,
+        })
+    end
+    local function text(x,y,s,size,color,bold)
+        return make("Text",{Text=s,Size=size or 14,Font=bold and 2 or 1,Color=color or white,Outline=false},x,y)
+    end
+    local function button(x,y,w,h,label,callback)
+        local b={x=x,y=y,w=w,h=h,group=group,bg=box(x,y,w,h,card,8),
+            label=text(x+12,y+(h-16)/2,label,14,white,true),callback=callback}
+        buttons[#buttons+1]=b
+        return b
+    end
+    local function money(n)
+        local s=tostring(math.floor(tonumber(n) or 0))
+        local result=s:reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,","")
+        return "$"..result
+    end
+    local function keyName(k)
+        if k==303 then return "Right Shift" end
+        if k>=97 and k<=122 then return string.upper(string.char(k)) end
+        if k>=48 and k<=57 then return string.char(k) end
+        return tostring(k)
+    end
+    local function fit()
+        local camera=workspace:FindFirstChildOfClass("Camera")
+        local viewport=camera and camera.ViewportSize
+        if viewport and finite(viewport.X) and finite(viewport.Y) and viewport.X>0 and viewport.Y>0 then
+            viewportW,viewportH=viewport.X,viewport.Y
+        end
+        local margin=12
+        local maximum=math.min((viewportW-margin*2)/panel.w,(viewportH-margin*2)/panel.h)
+        panel.baseScale=math.max(.65,math.min(1.75,viewportH/1080))
+        panel.scale=math.max(.1,math.min(maximum,panel.baseScale*panel.zoom))
+        local sx=math.max(0,viewportW-panel.w*panel.scale-margin*2)
+        local sy=math.max(0,viewportH-panel.h*panel.scale-margin*2)
+        if not drag and not resizing then
+            panel.x=margin+math.max(0,math.min(1,tonumber(layout.anchorX) or .95))*sx
+            panel.y=margin+math.max(0,math.min(1,tonumber(layout.anchorY) or .5))*sy
+        end
+        panel.x=math.max(margin,math.min(viewportW-panel.w*panel.scale-margin,panel.x))
+        panel.y=math.max(margin,math.min(viewportH-panel.h*panel.scale-margin,panel.y))
+        if drag or resizing then
+            layout.anchorX=sx>0 and (panel.x-margin)/sx or .5
+            layout.anchorY=sy>0 and (panel.y-margin)/sy or .5
+            layout.zoom=panel.zoom
+            requestSave()
+        end
+    end
+    box(0,0,560,806,Color3.fromRGB(37,51,67),17)
+    box(1,1,558,804,navy,16)
+    box(23,23,4,35,accent,2)
+    text(38,18,"Mad City",27,white,true)
+    text(39,50,"Robbery Control",13,muted)
+    button(474,25,64,32,"Hide",function() panel.visible=false end)
+    local statusCard=box(20,80,520,54,card,10)
+    local statusText=text(36,88,"Automation Off",17,amber,true)
+    local activityText=text(36,112,"Ready when you are",12,muted)
+    box(20,146,520,88,card,10)
+    local currentText=text(35,157,"No Active Heist",21,white,true)
+    local bagText=text(36,187,"Bag: $0",14,accent)
+    local heistRewardText=text(340,187,"Last payout: --",12,muted)
+    local receiptText=text(36,210,"Waiting for a server-confirmed payout",11,muted)
+    box(20,246,254,78,card,10)
+    text(35,258,"Script Earnings",12,muted)
+    local scriptMoney=text(35,279,"$0",25,accent,true)
+    box(286,246,254,78,card,10)
+    text(301,258,"Server Earnings",12,muted)
+    local serverMoney=text(301,279,"$0",25,white,true)
+    local tabs={}
+    for i,name in ipairs({"Heists","Ignore","Control","Movement"}) do
+        tabs[i]=button(20+(i-1)*105,338,100,34,name,function()
+            if panel.tab~=i then
+                panel.tab=i; panel.switch={to=i,at=os.clock()}; panel.tabOpacity=.65
+                layout.tab=i; requestSave()
+            end
+        end)
+    end
+    ctl.SelectTab=function(index)
+        if type(index)~="number" or index%1~=0 or not tabs[index] then return false end
+        tabs[index].callback(); return true
+    end
+    group=1
+    text(34,391,"Heist",12,muted,true)
+    text(171,391,"Availability",12,muted,true)
+    text(291,391,"Result",12,muted,true)
+    text(416,391,"Last Payout",12,muted,true)
+    local rows={}
+    for i,d in ipairs(definitions) do
+        local y=417+(i-1)*32
+        local definition=d
+        local row={bg=box(20,y,520,28,card,8),label=text(34,y+6,d.name,13,white,true)}
+        row.label.Size=13
+        row.availability=text(171,y+6,"Closed",12,muted)
+        row.result=text(291,y+6,"--",12,muted)
+        row.payout=text(424,y+6,"--",12,accent)
+        rows[i]=row
+    end
+    text(34,716,"Payout amounts come from verified receipts.",12,muted)
+    button(20,735,254,30,"Retry Interrupted Heist",function() ctl.RetryHeist() end)
+    button(286,735,254,30,"Retry Ship",function() ctl.RetryHeist("Ship") end)
+    group=2
+    text(35,392,"Choose Heists To Ignore",18,white,true)
+    text(35,420,"Changes apply after the current heist.",12,muted)
+    local ignoredRows={}
+    for i,d in ipairs(definitions) do
+        local definition=d
+        local y=447+(i-1)*30
+        local row=button(20,y,520,27,d.name,function()
+            ctl.SetIgnored(definition.name,not ctl.IsIgnored(definition.name))
+        end)
+        row.status=text(423,y+6,"Included",12,accent)
+        ignoredRows[i]=row
+    end
+    button(20,735,254,30,"Include All",function()
+        for _,d in ipairs(definitions) do ctl.SetIgnored(d.name,false) end
+        requestSave()
+    end)
+    button(286,735,254,30,"Ignore All",function()
+        for _,d in ipairs(definitions) do ctl.SetIgnored(d.name,true) end
+        requestSave()
+    end)
+    group=3
+    local start=button(20,392,520,48,"Start Automation",function() ctl.Toggle() end)
+    local returnButton=button(20,454,520,39,"Return To Safe Place: On",function()
+        CONFIG.RETURN_SAFE=not CONFIG.RETURN_SAFE; requestSave()
+    end)
+    local autoButton=button(20,505,520,39,"Start Automatically: Off",function()
+        CONFIG.AUTO_START=not CONFIG.AUTO_START; requestSave()
+    end)
+    local toggleButton=button(20,556,254,39,"Toggle Key: K",function() binding="TOGGLE_KEY" end)
+    local panelButton=button(286,556,254,39,"Panel Key: Right Shift",function() binding="PANEL_KEY" end)
+    text(35,624,"This Run",13,muted)
+    local sessionMoney=text(35,648,"$0",23,accent,true)
+    text(300,624,"Confirmed Payouts",13,muted)
+    local completedText=text(300,648,"0",23,white,true)
+    button(20,695,520,32,"Retry Interrupted Heist",function() ctl.RetryHeist() end)
+    text(35,738,"Recovery waits for availability; completed heists stay done.",12,muted)
+    group=4
+    text(35,398,"Tween Speed",16,white,true)
+    local speedText=text(35,424,"400 studs / second",13,accent)
+    button(392,394,66,38,"- 25",function() CONFIG.SPEED=math.max(25,CONFIG.SPEED-25); requestSave() end)
+    button(470,394,66,38,"+ 25",function() CONFIG.SPEED=math.min(600,CONFIG.SPEED+25); requestSave() end)
+    text(35,477,"Travel Height",16,white,true)
+    local heightText=text(35,503,"250 studs",13,accent)
+    button(392,473,66,38,"- 25",function() CONFIG.CRUISE_Y=math.max(100,CONFIG.CRUISE_Y-25); requestSave() end)
+    button(470,473,66,38,"+ 25",function() CONFIG.CRUISE_Y=math.min(600,CONFIG.CRUISE_Y+25); requestSave() end)
+    box(20,550,520,110,card,10)
+    text(35,565,"Saved Safe Place",15,white,true)
+    text(35,594,string.format("X %.2f    Y %.2f    Z %.2f",CONFIG.SAFE_X,CONFIG.SAFE_Y,CONFIG.SAFE_Z),13,accent)
+    text(35,623,"Returns using the current tween speed.",12,muted)
+    text(35,697,"Drag the header to move the panel.",12,muted)
+    text(35,719,"Drag the bottom-right corner to resize it.",12,muted)
+
+
+    group=nil
+    local footer=text(26,775,"Toggle: K   |   Panel: Right Shift",11,muted)
+    text(535,779,"/",15,muted,true)
+    local hint=text(18,18,"Robbery Control | Right Shift",13,accent,true)
+    elements[#elements].hint=true
+
+
+    local function same(key,a,b,kind)
+        if a==nil or b==nil then return a==b end
+        if key=="Color" then return a.R==b.R and a.G==b.G and a.B==b.B end
+        if key=="Position" or (key=="Size" and kind~="Text") then return a.X==b.X and a.Y==b.Y end
+        return a==b
+    end
+    local function flush()
+        for _,e in ipairs(elements) do
+            local values,cache,raw=e.values,e.cache,e.raw
+            if not values.Visible then
+                if cache.Visible~=false then raw.Visible=false; cache.Visible=false end
+            else
+                for key,value in pairs(values) do
+                    if key~="Visible" and not same(key,cache[key],value,e.kind) then raw[key]=value; cache[key]=value end
+                end
+                if cache.Visible~=true then raw.Visible=true; cache.Visible=true end
+            end
+        end
+    end
+    function ctl.ShowUI() panel.visible=true; fit() end
+    function ctl.ToggleUI()
+        local now=os.clock()
+        if now-lastPanelToggle<.25 then return end
+        lastPanelToggle=now
+        panel.visible=not panel.visible
+        if panel.visible then fit() end
+    end
+    uiInput=function(key)
+        if binding then
+            if type(key)~="number" or key<9 or key>400 then return true end
+            if key~=27 then
+                local other=binding=="TOGGLE_KEY" and "PANEL_KEY" or "TOGGLE_KEY"
+                if key~=CONFIG[other] then CONFIG[binding]=key; requestSave() end
+            end
+            binding=nil
+            return true
+        end
+        if key==CONFIG.PANEL_KEY then ctl.ToggleUI(); return true end
+        return false
+    end
+    uiDestroy=function()
+        if connection then connection:Disconnect(); connection=nil end
+        for _,object in ipairs(objects) do pcall(function() object:Remove() end) end
+        objects={}
+        uiInput=nil
+    end
+    ctl.UIInfo=function()
+        return {visible=panel.visible,drawings=#objects,x=panel.x,y=panel.y,scale=panel.scale,
+            width=panel.w*panel.scale,height=panel.h*panel.scale,viewportX=viewportW,viewportY=viewportH,progress=panel.progress,tab=panel.tab,transitioning=panel.switch~=nil,tabOpacity=panel.tabOpacity,holdVisible=ctl.HoldVisible,holdProgress=ctl.HoldProgress}
+    end
+    fit()
+    connection=RunService.RenderStepped:Connect(function()
+        if not ctl.Active then return end
+        local now=os.clock()
+        local rawDown=ismouse1pressed()
+        if rawDown and not rawMouseDown and now>=(ctl.SyntheticClickUntil or 0) then queuedClick={x=mouse.X,y=mouse.Y} end
+        rawMouseDown=rawDown
+        if now-lastRender<1/45 then return end
+        local dt=math.min(.1,now-lastFrame)
+        lastFrame,lastRender=now,now
+        panel.progress=panel.progress+((panel.visible and 1 or 0)-panel.progress)*math.min(1,dt*17)
+        if math.abs(panel.progress-(panel.visible and 1 or 0))<.004 then panel.progress=panel.visible and 1 or 0 end
+        if panel.switch then
+            local t=math.min(1,(now-panel.switch.at)/.08)
+            panel.tabOpacity=.65+.35*(1-(1-t)*(1-t))
+            if t>=1 then panel.tabOpacity=1; panel.switch=nil end
+        end
+        local focused=isrbxactive()
+        local panelKey=CONFIG.PANEL_KEY==303 and iskeypressed(161) or false
+        if panelKey and not previousPanelKey and focused and not binding then ctl.ToggleUI() end
+        previousPanelKey=panelKey
+        local mx,my=mouse.X,mouse.Y
+        if not finite(mx) or not finite(my) then mx,my=-10000,-10000 end
+        local down=ismouse1pressed()
+        if not focused then drag,resizing=nil,nil end
+        if drag and down then panel.x=mx-drag.x; panel.y=my-drag.y end
+        if resizing and down then panel.zoom=math.max(.5,math.min(2,resizing.zoom+(mx-resizing.x)/(panel.w*panel.baseScale))) end
+        if not down and (drag or resizing) then requestSave(); drag,resizing=nil,nil end
+        if now-lastFit>.25 or drag or resizing then fit(); lastFit=now end
+        local x=(mx-panel.x)/panel.scale
+        local y=(my-panel.y)/panel.scale
+        local visible=panel.progress>.005
+        for _,e in ipairs(elements) do
+            local shown=visible and (not e.group or e.group==panel.tab)
+            e.values.Visible=shown
+            e.values.Transparency=panel.progress*(e.group and panel.tabOpacity or 1)
+            e.values.Position=Vector2.new(panel.x+e.x*panel.scale,panel.y+(e.y+28*(1-panel.progress))*panel.scale)
+            if e.kind=="Text" then e.values.Size=math.max(9,e.font*panel.scale)
+            elseif e.kind=="Circle" then e.values.Radius=e.radius*panel.scale
+            elseif e.w then e.values.Size=Vector2.new(e.w*panel.scale,e.h*panel.scale) end
+
+
+            if e.hint then
+                e.values.Visible=not visible
+                e.values.Position=Vector2.new(18,18)
+                e.values.Transparency=1
+            end
+        end
+        for _,b in ipairs(buttons) do
+            local over=panel.visible and (not b.group or b.group==panel.tab) and x>=b.x and x<=b.x+b.w and y>=b.y and y<=b.y+b.h
+            b.bg.Color=over and hover or card
+            b.label.Color=white
+        end
+        statusText.Text=ctl.Paused and "Automation Off" or "Automation On"
+        statusText.Color=ctl.Paused and amber or accent
+        statusCard.Color=ctl.Paused and Color3.fromRGB(47,37,28) or Color3.fromRGB(20,49,44)
+        activityText.Text=ctl.Paused and "Paused - holding position safely" or string.sub(ctl.State,1,73)
+        local displayedHeist=ctl.Heist or (pendingReceipt and pendingReceipt.heist)
+        currentText.Text=displayedHeist and ((ctl.Paused and "Paused: " or ctl.Delivering and "Delivering: " or pendingReceipt and pendingReceipt.clearedAt and "Verifying: " or "Robbing: ")..displayedHeist) or "No Active Heist"
+        local definition=currentDefinition
+        local capacity=definition and definition.capacity
+        bagText.Text="Bag: "..money(ctl.BagValue)..((ctl.CurrentBag or 0)>0 and (" | "..tostring(ctl.CurrentBag)..(capacity and "/"..tostring(capacity) or "").." "..tostring(ctl.BagKind or "")) or "")
+        if definition and definition.name=="Train" then
+            bagText.Text="Bag: "..money(ctl.BagValue).." | Loot "..tostring(ctl.TrainCollected or 0).."/"..tostring(ctl.TrainTotal or 0)
+        end
+        receiptText.Text=pendingReceipt and "Awaiting a verified server payout" or (ctl.LastReward>0 and "Last payout: "..money(ctl.LastReward) or "No payouts confirmed this run")
+        local knownPayout=displayedHeist and payoutHistory[displayedHeist]
+        heistRewardText.Text=knownPayout and "Last payout: "..money(knownPayout.last) or "Last payout: --"
+        scriptMoney.Text=money(ctl.Earnings)
+        serverMoney.Text=money(ctl.ServerEarnings)
+        sessionMoney.Text=money(ctl.SessionEarnings)
+        completedText.Text=tostring(ctl.Completed)
+        start.label.Text=ctl.Paused and "Start Automation" or "Pause Automation"
+        start.bg.Color=ctl.Paused and accent or Color3.fromRGB(73,36,48)
+        start.label.Color=ctl.Paused and navy or red
+        returnButton.label.Text="Return To Safe Place: "..(CONFIG.RETURN_SAFE and "On" or "Off")
+        autoButton.label.Text="Start Automatically: "..(CONFIG.AUTO_START and "On" or "Off")
+        toggleButton.label.Text=binding=="TOGGLE_KEY" and "Press a key..." or "Toggle Key: "..keyName(CONFIG.TOGGLE_KEY)
+        panelButton.label.Text=binding=="PANEL_KEY" and "Press a key..." or "Panel Key: "..keyName(CONFIG.PANEL_KEY)
+        speedText.Text=tostring(CONFIG.SPEED).." studs / second"
+        heightText.Text=tostring(CONFIG.CRUISE_Y).." studs"
+        footer.Text="Toggle: "..keyName(CONFIG.TOGGLE_KEY).." | Panel: "..keyName(CONFIG.PANEL_KEY).." | v21"
+        hint.Text="Robbery Control | "..keyName(CONFIG.PANEL_KEY)
+
+
+        for i,b in ipairs(tabs) do if i==panel.tab then b.bg.Color=selected; b.label.Color=accent end end
+        for i,d in ipairs(definitions) do
+            local row=rows[i]
+            local s=ledger.states[d.name] or {}
+            local enabled=enabledHeists[d.name]~=false
+            row.availability.Text=not enabled and "Excluded" or d.name=="Ship" and (ctl.ShipReason or "Waiting dock") or s.open and "Available" or "Closed"
+            row.availability.Color=enabled and s.open and accent or muted
+            local result=s.result or (s.attempted==s.generation and "Visited" or "--")
+            if s.paidGeneration==s.generation then result="Paid" end
+            if result=="Awaiting Payout" then result="Verifying" end
+            if result=="In Progress" then result=ctl.Paused and ctl.Heist==d.name and "Paused" or "Robbing" end
+            row.result.Text=result
+            row.result.Color=result=="Paid" and accent or result=="Robbing" and amber or muted
+            local history=payoutHistory[d.name]
+            row.payout.Text=history and money(history.last) or "--"
+            row.label.Color=enabled and white or muted
+            row.bg.Color=ctl.Heist==d.name and selected or card
+            local ignored=not enabled
+            ignoredRows[i].status.Text=ignored and "Ignored" or "Included"
+            ignoredRows[i].status.Color=ignored and red or accent
+            ignoredRows[i].label.Color=ignored and muted or white
+        end
+        if panel.visible and panel.progress>.99 and focused and queuedClick then
+            x=(queuedClick.x-panel.x)/panel.scale
+            y=(queuedClick.y-panel.y)/panel.scale
+            if x>=panel.w-25 and x<=panel.w and y>=panel.h-25 and y<=panel.h then
+                resizing={x=mx,zoom=panel.zoom}
+            else
+                local clicked=false
+                for _,b in ipairs(buttons) do
+                    if (not b.group or b.group==panel.tab) and x>=b.x and x<=b.x+b.w and y>=b.y and y<=b.y+b.h then
+                        clicked=true; b.callback(); break
+                    end
+                end
+                if not clicked and x>=0 and x<=panel.w and y>=0 and y<72 then drag={x=mx-panel.x,y=my-panel.y} end
+            end
+        end
+        queuedClick=nil
+        previousDown=down
+        local ok,err=pcall(flush)
+        if not ok then ctl.UIError=tostring(err) end
+    end)
+end
+
+refresh()
+pollStates()
+if ctl.Paused and alive() then ctl.PauseAnchor=root.Position end
+if not bag() then pendingReceipt=nil; ctl.ResumeHeist=nil; requestSave() end
+
+ctl.Toggle=function()
+    ctl.Paused=not ctl.Paused
+    ctl.PauseAnchor=ctl.Paused and currentDefinition and root and root.Position or nil
+    if ctl.Paused then ctl.PauseAt=os.clock()
+    elseif ctl.PauseAt then ctl.PausedTime=ctl.PausedTime+os.clock()-ctl.PauseAt; ctl.PauseAt=nil end
+    release()
+    if heldToolKey then pcall(keyrelease,heldToolKey); heldToolKey=nil end
+    log(ctl.Paused and "Automation Off" or "Automation On")
+end
+
+local movementAccum=0
+
+frameConnection=RunService.RenderStepped:Connect(function(dt)
+    if not ctl.Active or not root then return end
+    if ctl.Paused then
+        if ctl.PauseAnchor and humanoid and humanoid.Health>0 and not arrested() then
+            if not ctl.PauseHoldAt or os.clock()-ctl.PauseHoldAt>.1 then
+                ctl.PauseHoldAt=os.clock()
+                pcall(function() root.AssemblyLinearVelocity=zeroVelocity; root.CFrame=CFrame.new(ctl.PauseAnchor) end)
+            end
+        end
+        return
+    end
+    if not goal then return end
+    if not humanoid or not humanoid.Health or humanoid.Health<=0 then return end
+    local liveCharacter=LP.Character
+    local liveRoot=child(liveCharacter,"HumanoidRootPart")
+    if not root.Parent or not liveRoot or liveRoot.Address~=characterAddress then return end
+    local st=currentDefinition and ledger.states[currentDefinition.name]
+    if st and not st.open and not ctl.Delivering then
+        goal=nil; followPart,followOffset=nil,nil; release(); return
+    end
+    if ctl.Delivering and not canDeliver(currentDefinition) then
+        goal=nil; followPart,followOffset=nil,nil; release(); return
+    end
+    checkPortal()
+    local g=portalTransferred and portalPosition or goal
+    if followPart and followOffset and followPart.Parent then g=followPart.Position+followOffset
+    elseif followPart and followAnchor and followAnchor.Parent and followAnchorOffset then
+        g=followAnchor.CFrame:PointToWorldSpace(followAnchorOffset)
+    end
+    local p=root.Position
+    if not p or not finite(p.X) or not finite(p.Y) or not finite(p.Z) then return end
+    dt=finite(dt) and math.max(.001,math.min(.1,dt)) or 1/60
+    movementAccum=math.min(.2,movementAccum+dt)
+    if movementAccum<.1 then return end
+    dt=movementAccum; movementAccum=0
+    local dx,dy,dz=g.X-p.X,g.Y-p.Y,g.Z-p.Z
+    local length=math.sqrt(dx*dx+dy*dy+dz*dz)
+    local alpha=length>.001 and math.min(1,CONFIG.SPEED*dt/length) or 1
+    local ok=pcall(function()
+        if not ctl.LastVelocityClear or os.clock()-ctl.LastVelocityClear>.15 then
+            root.AssemblyLinearVelocity=zeroVelocity; ctl.LastVelocityClear=os.clock()
+        end
+        root.CFrame=CFrame.new(p.X+dx*alpha,p.Y+dy*alpha,p.Z+dz*alpha)
+        if alpha>=1 then reachedVersion=movementVersion end
+    end)
+    if not ok then root=nil; release() end
+end)
+
+inputConnection=game:GetService("UserInputService").InputBegan:Connect(function(input)
+    if not isrbxactive() then return end
+    if uiInput and uiInput(input.KeyCode) then return end
+    if input.KeyCode==CONFIG.TOGGLE_KEY then
+        ctl.Toggle()
+    end
+end)
+
+
+if CONFIG.ui then
+    local ok,err=pcall(buildRobberyUI)
+    if not ok then
+        ctl.UIError=tostring(err)
+        log("UI error: "..tostring(err))
+        if uiDestroy then uiDestroy() end
+    end
+end
+
+task.spawn(function()
+    while ctl.Active do
+        local ok,err=pcall(function()
+            if os.clock()-lastRefresh>.25 then refresh() end
+            if os.clock()-lastStatePoll>.2 then pollStates() end
+            monitorMoney()
+            saveSettings(false)
+        end)
+        if not ok then ctl.MonitorError=tostring(err) end
+        task.wait(.1)
+    end
+end)
+
+task.spawn(function()
+    while ctl.Active do
+        local ok,err=pcall(function()
+            refresh(); pollStates()
+            activeEpoch=nil; deadline=nil; abortReason=nil
+            lastHealth=alive() and humanoid.Health or nil
+            if ctl.Paused or not alive() then release(); task.wait(.25); return end
+            local team=LP.Team and string.lower(LP.Team.Name) or ""
+            if team=="police" or team=="heroes" then
+                state("Join Prisoners or Criminals to run robberies"); task.wait(1); return
+            end
+            if arrested() then
+                goal=nil; followPart,followOffset=nil,nil
+                local char=LP.Character
+                if child(char,"Arresting") or child(char,"Arrested") then
+                    state("Arrested; waiting for release"); task.wait(.5); return
+                end
+                state("Returning after arrest")
+                currentDefinition=nil; ctl.Recovering=true
+                travel(Vector3.new(CONFIG.SAFE_X,CONFIG.SAFE_Y,CONFIG.SAFE_Z))
+                waitFor(2); ctl.Recovering=false; return
+            end
+            activeEpoch=characterEpoch
+            if pendingReceipt and pendingReceipt.clearedAt then
+                state("Verifying server payout"); waitFor(.2); return
+            end
+            if bag() then
+                local resume=(pendingReceipt and pendingReceipt.heist) or ctl.ResumeHeist
+                if resume and (not currentDefinition or currentDefinition.name~=resume) then
+                    for _,d in ipairs(definitions) do
+                        if d.name==resume then currentDefinition=d; ctl.Heist=d.name; break end
+                    end
+                    ctl.ResumeHeist=nil
+                end
+                local d=currentDefinition
+                local st=d and ledger.states[d.name]
+                if not canDeliver(d) then
+                    if st and st.open then
+                        if st.retryAfter and os.clock()<st.retryAfter then state("Waiting to continue "..d.name); task.wait(.25); return end
+                        abortReason=nil
+                        if not continueBag(d) then
+                            queueRecovery(d,abortReason)
+                            goal=nil; followPart,followOffset=nil,nil
+                            return
+                        end
+                    else
+                        goal=nil; followPart,followOffset=nil,nil
+                        state("Waiting for heist availability; partial bag retained")
+                        task.wait(.25); return
+                    end
+                end
+                if not deliver() then
+                    goal=nil; followPart,followOffset=nil,nil
+                    state("Delivery not confirmed; bag retained")
+                    task.wait(1)
+                end
+                return
+            end
+            if root.Position.Y>5000 then
+                if not leaveInterior() then
+                    goal=nil; followPart,followOffset=nil,nil
+                    state("Waiting for interior exit; automation stays on")
+                    task.wait(1)
+                end
+                return
+            end
+            local chosen
+            if continuingHeist then
+                for _,d in ipairs(definitions) do
+                    local st=ledger.states[d.name]
+                    if d.name==continuingHeist and st and st.open and st.result=="Interrupted" and enabledHeists[d.name]~=false then chosen=d; break end
+                end
+                continuingHeist=nil
+            end
+            local priority={Train=1,Plane=2,Ship=3}
+            for _,d in ipairs(definitions) do
+                local st=ledger.states[d.name]
+                if st and st.open and st.attempted~=st.generation and enabledHeists[d.name]~=false and (not st.retryAfter or os.clock()>=st.retryAfter) then
+                    if not chosen or (priority[d.name] or 10)<(priority[chosen.name] or 10) then chosen=d end
+                end
+            end
+            if ctl.NextHeist then
+                for _,d in ipairs(definitions) do
+                    local st=ledger.states[d.name]
+                    if d.name==ctl.NextHeist and st and st.open and enabledHeists[d.name]~=false then chosen=d; ctl.NextHeist=nil; break end
+                end
+            end
+            if not chosen then
+                ctl.Heist=nil; currentDefinition=nil; ctl.Delivering=false
+                if CONFIG.RETURN_SAFE then
+                    local safe=Vector3.new(CONFIG.SAFE_X,CONFIG.SAFE_Y,CONFIG.SAFE_Z)
+                    if distance(root.Position,safe)>2 then travel(safe) end
+                    if valid() then goal=safe end
+                else goal=nil; followPart,followOffset=nil,nil end
+                state("Waiting for a new heist"); waitFor(.5); return
+            end
+            local d=chosen
+            currentDefinition=d
+            local st=ledger.states[d.name]
+            currentGeneration=st.generation; st.attempted=st.generation; st.result="In Progress"; st.retryAfter=nil
+            ctl.Heist=d.name; ctl.ResumeHeist=nil; ctl.Delivering=false; ctl.CollectionIncomplete=false
+            hazardScanAt=0; scanSafety(d); armReceipt(d)
+            deadline=os.clock()+CONFIG.HEIST_SECONDS
+            state("Starting "..d.name)
+            local succeeded
+            if d.kind=="jewelry" then succeeded=collectJewelry(d)
+            elseif d.name=="Train" then succeeded=collectTrain(d)
+            elseif d.name=="Mall" then succeeded=collectMall(d)
+            elseif entry(d) and setup(d) then
+                if d.kind=="volume" then succeeded=collectVolume(d) else succeeded=collectItems(d) end
+            end
+            release(); deadline=nil
+            if not ctl.Active then return end
+            local interrupted=not valid()
+            if interrupted then
+                log(d.name..": interrupted ("..tostring(abortReason or "respawn/arrest").."); checking recovery")
+                goal=nil; followPart,followOffset=nil,nil
+                if pendingReceipt and not bag() then pendingReceipt=nil end
+                if alive() and not arrested() and abortReason and abortReason~="Heist closed" then
+                    local retreat=root.Position+Vector3.new(0,18,0)
+                    abortReason=nil; currentDefinition=nil; rawMoveTo(retreat)
+                    currentDefinition=d; lastHealth=alive() and humanoid.Health or nil
+                end
+            elseif bag() then
+                if canDeliver(d) then
+                    if not deliver() then state("Full bag retained; delivery will be checked again") end
+                else
+                    goal=nil; followPart,followOffset=nil,nil
+                end
+            else log(d.name..": no collectible loot confirmed") end
+            if st.generation==currentGeneration and st.result~="Paid" then
+                st.result=interrupted and "Interrupted" or pendingReceipt and pendingReceipt.seenBag and "Awaiting Payout" or "Incomplete"
+            end
+            if pendingReceipt and not pendingReceipt.seenBag then pendingReceipt=nil end
+            if st.result~="Paid" and not (pendingReceipt and pendingReceipt.fullConfirmed) and (interrupted or not succeeded) then
+                queueRecovery(d,abortReason)
+            end
+            ctl.Heist=nil; requestSave(); waitFor(.3)
+        end)
+        if not ok then
+            ctl.HoldName=nil
+            release(); goal=nil; followPart,followOffset=nil,nil
+            local st=ctl.Heist and ledger.states[ctl.Heist]
+            if st then st.result="Interrupted" end
+            log("Error: "..tostring(err))
+            if currentDefinition and ledger.states[currentDefinition.name] then queueRecovery(currentDefinition,"Execution error") end
+            state("Recovering from execution error")
+            task.wait(2)
+        end
+        task.wait(.1)
+    end
+end)
+log(ctl.Paused and "Automation Off. Start with the UI or K." or "Automation On. K pauses or resumes.")
