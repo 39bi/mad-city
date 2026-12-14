@@ -1,3 +1,4 @@
+ 
 local CONFIG = {
     ui = true,
     AUTO_START = false,
@@ -73,7 +74,7 @@ for _,key in ipairs({"RETURN_SAFE","AUTO_START"}) do
     if type(saved.settings)=="table" and type(saved.settings[key])=="boolean" then CONFIG[key]=saved.settings[key] end
 end
 if (tonumber(saved.version) or 0)<3 then CONFIG.AUTO_START=true end
-local ctl = {Build="2026-12-14-main-only-21",Active = true, Paused = CONFIG.ui and not CONFIG.AUTO_START or false, State = "Starting", Heist = nil,
+local ctl = {Build="2026-12-15-instant-23",Active = true, Paused = CONFIG.ui and not CONFIG.AUTO_START or false, State = "Starting", Heist = nil,
     Earnings = finite(saved.earnings) and math.max(0,saved.earnings) or math.max(0,priorEarnings or 0),
     SessionEarnings=0,ServerEarnings=0,Completed=0,CurrentBag=0,LastReward=0}
 ctl.ResumeHeist=saved.server==tostring(game.JobId) and saved.activeHeist or nil
@@ -224,9 +225,9 @@ local definitions = {
     {name="Plane", kind="items", loot={PlaneCrate=7.5}, setup={HackKeypad=10,PlaneButton=0.5}},
     {name="Ship",kind="volume"},
 }
--- Native bag units for this Chapter 1 place/profile, checked against the
--- repeated confirmed payouts: dollars, diamonds, treasure, weapons and gold.
--- Train is a generated set of loot sources and has no fixed cash target.
+ 
+ 
+ 
 local heistCapacities={Bank=3000,Casino=4000,Club=6000,Mall=6000,Jewelry=30,Pyramid=15,Plane=5,Ship=20}
 for _,d in ipairs(definitions) do
     if enabledHeists[d.name]==nil then enabledHeists[d.name]=true end
@@ -431,7 +432,7 @@ local function valid()
     return ctl.Active and not abortReason and (ctl.Recovering or not arrested()) and alive() and (not activeEpoch or activeEpoch==characterEpoch)
 end
 
--- Cache geometry infrequently. Expanded oriented bounds protect the whole avatar.
+ 
 local function scanSafety(d)
     if os.clock()-hazardScanAt>5 then
         hazardScanAt=os.clock(); hazards={}
@@ -580,7 +581,7 @@ local function moveTo(p,targetPart,offset)
     if not alive() then return false end
     if currentDefinition then scanSafety(currentDefinition) end
     if segmentHazard(root.Position,p) then
-        -- Prefer overhead routes; Jewelry must stay above its floor.
+         
         local high=math.max(root.Position.Y,p.Y)+12
         local up=Vector3.new(root.Position.X,high,root.Position.Z)
         local across=Vector3.new(p.X,high,p.Z)
@@ -833,93 +834,31 @@ local function interact(target, seconds, d)
     local looting=d.loot and d.loot[name]
     if looting and fullMessage(d) then return true end
     release()
-    state("Approaching " .. name)
     local owner=child(target,name) or target:FindFirstChildOfClass("Script")
     local event=child(owner,"Event")
-    if event and event.ClassName=="RemoteEvent" then
-        local offset=Vector3.new(0,2,0)
-        if not moveTo(target.Position+offset,target,offset) then return false end
-        state("Collecting "..name)
-        local mall=d.name=="Mall"
-        local hold=mall and seconds/3+.05 or seconds+.15
-        beginHold(name,hold)
-        if not waitFor(hold) then return false end
-        if not settleTarget(target,d) then return false end
-        local before=bagWorth()
-        local ok=pcall(function() event:FireServer() end)
-        if not ok then return false end
-        if not mall then return waitFor(1.5) end
-        local sent=activeClock()
-        while activeClock()-sent<1.5 do
-            if looting and bagWorth()>before+.5 then ctl.HoldName=nil; return true end
-            if not looting and (not usable(target,d) or target.Name~=name) then ctl.HoldName=nil; return true end
-            if not waitFor(.05) then return false end
-        end
-        ctl.HoldName=nil
-        return true
+    if not event or event.ClassName~="RemoteEvent" then
+        log("Instant interaction unavailable: "..name)
+        return false
     end
-    for _, offset in ipairs(offsets) do
-        local p=target.Position
-        local destination=Vector3.new(p.X+offset[1],p.Y+offset[2],p.Z+offset[3])
-        local offsetVector=Vector3.new(offset[1],offset[2],offset[3])
-        if not moveTo(destination,target,offsetVector) or not waitFor(.35) then return false end
-        local token=promptFor(target,name)
-        if token then
-            if looting and fullMessage(d) then return true end
-            while valid() and not isrbxactive() do
-                state("Focus Roblox to continue")
-                if not waitFor(.2) then return false end
-            end
-            state("Holding E: " .. name)
-            beginHold(name,seconds+.6)
-            pcall(keyrelease,69)
-            if not waitFor(.15) then return false end
-            keypress(69)
-            holding=true
-            local started=os.clock()
-            while valid() and os.clock()-started<seconds+.6 do
-                if looting and fullMessage(d) then release(); return true end
-                if not holding then return false end
-                if not isrbxactive() then release(); return false end
-                if target.Name~=name or not target.Parent then break end
-                if os.clock()-started>.3 and promptFor(target,name)~=token then break end
-                if not waitFor(.05) then release(); return false end
-            end
-            release()
-            state("Checking " .. name)
-            return waitFor(1.25)
+    local offset=Vector3.new(0,2,0)
+    state("Approaching "..name)
+    if not moveTo(target.Position+offset,target,offset) or not settleTarget(target,d) then return false end
+    local before=bagWorth()
+    state("Collecting "..name)
+    local sent=activeClock()
+    local ok,err=pcall(function() event:FireServer() end)
+    if not ok then log("Interaction failed: "..tostring(err)); return false end
+    ctl.InstantRequests=(ctl.InstantRequests or 0)+1
+    local open=target.Parent and child(target.Parent,"Open")
+    while activeClock()-sent<2 do
+        if looting and (bagWorth()>before+.5 or fullMessage(d)) then
+            ctl.InstantConfirmed=(ctl.InstantConfirmed or 0)+1
+            return true
         end
+        if not looting and (not usable(target,d) or target.Name~=name or open and open.Value==true) then return true end
+        if not waitFor(.05) then return false end
     end
-    if name=="HackComputer" or name=="HackKeyPad" or name=="HackKeypad" then
-        local owner=child(target,name)
-        local event=child(owner,"Event")
-        local popupLabel=child(cachedPopup,"Action")
-        local action=popupLabel and popupLabel.Text
-        if event and event.ClassName=="RemoteEvent" and (not action or action=="Hack") then
-            while valid() and not isrbxactive() do
-                state("Focus Roblox to continue")
-                if not waitFor(.2) then return false end
-            end
-            state("Holding E: " .. name)
-            pcall(keyrelease,69)
-            if not waitFor(.15) then return false end
-            keypress(69)
-            holding=true
-            local heldAt=os.clock()
-            while valid() and os.clock()-heldAt<seconds+.5 do
-                if not isrbxactive() then release(); return false end
-                if not waitFor(.05) then release(); return false end
-            end
-            release()
-            if valid() and target.Parent and target.Name==name then
-                local ok=pcall(function() event:FireServer() end)
-                if not ok then return false end
-            end
-            return waitFor(1.25)
-        end
-    end
-    log("No matching E prompt: " .. name)
-    return false
+    return not looting
 end
 
 local function nearest(items, seen)
@@ -969,30 +908,29 @@ local function collectTrain(d)
             local id=tostring(target.Address)
             local name=target.Name
             attempts[id]=(attempts[id] or 0)+1
-            -- Follow a live loot part from first approach to final acknowledgement.
-            -- No static train coordinates and no generic popup target selection.
+             
+             
             local offset=Vector3.new(0,3.4,0)
             state("Following Train: "..name)
             if not moveTo(target.Position+offset,target,offset) then
                 ctl.CollectionIncomplete=true; log("Train approach did not settle; capacity remains unconfirmed"); return false
             end
             local before=bagWorth()
-            local heldAt=activeClock()
             state("Collecting Train: "..name)
-            beginHold(name,d.loot[name]+.2)
-            while valid() and activeClock()-heldAt<d.loot[name]+.2 do
-                if not usable(target,d) or target.Name~=name then break end
-                if not waitFor(.1) then return false end
-            end
             if not valid() then return false end
             if usable(target,d) and target.Name==name and settleTarget(target,d) then
                 local sent,err=pcall(function() remote:FireServer(name) end)
                 if not sent then log("Train request failed: "..tostring(err)); return false end
-                -- HUD amounts animate after the server response. Compare money value,
-                -- not counts whose units change between cash, gold and diamonds.
-                if not waitFor(1.6) then return false end
+                 
+                 
+                ctl.InstantRequests=(ctl.InstantRequests or 0)+1
+                local sentAt=activeClock()
+                while activeClock()-sentAt<2 and bagWorth()<=before+.5 do
+                    if not waitFor(.05) then return false end
+                end
                 local after=bagWorth()
                 if after>before+.5 then
+                    ctl.InstantConfirmed=(ctl.InstantConfirmed or 0)+1
                     done[id]=true
                     d.trainClaimed[id]=true
                     ctl.TrainCollected=ctl.TrainCollected+1
@@ -1379,8 +1317,8 @@ local function collectJewelry(d)
     local p=vent.Position
     if needsEntry then
     state("Stepping on Jewelry entry vent")
-    -- Physically cross the grate from above so its server touch handler fires.
-    -- Do this before selecting cases, even when another player opened it.
+     
+     
     if not travel(Vector3.new(p.X,p.Y+4,p.Z)) then return false end
     if not moveTo(Vector3.new(p.X,p.Y+2,p.Z)) or not waitFor(.4) then return false end
     if not moveTo(Vector3.new(p.X,p.Y-3,p.Z)) or not waitFor(1) then return false end
@@ -1405,7 +1343,7 @@ local function collectJewelry(d)
             end
         end
     end
-    -- Include large destructible valuables before standard cases.
+     
     table.sort(targets,function(a,b)
         if a.special~=b.special then return a.special==true end
         return a.part.Size.Magnitude>b.part.Size.Magnitude
@@ -1417,7 +1355,7 @@ local function collectJewelry(d)
         if activeClock()-started>CONFIG.COLLECTION_SECONDS then break end
         local v=t.part
         if usable(v,d) and v.Transparency<1 then
-            -- Keep the avatar beneath floor-height beams and out of the cases.
+             
             local offset=Vector3.new(0,4.5,0)
             local p=v.Position+offset
             if not segmentHazard(p,p) and not threatAt(p,14) and moveTo(p) then
@@ -1754,8 +1692,7 @@ local function buildRobberyUI()
         rows[i]=row
     end
     text(34,716,"Payout amounts come from verified receipts.",12,muted)
-    button(20,735,254,30,"Retry Interrupted Heist",function() ctl.RetryHeist() end)
-    button(286,735,254,30,"Retry Ship",function() ctl.RetryHeist("Ship") end)
+    button(20,735,520,30,"Retry Interrupted Heist",function() ctl.RetryHeist() end)
     group=2
     text(35,392,"Choose Heists To Ignore",18,white,true)
     text(35,420,"Changes apply after the current heist.",12,muted)
@@ -1948,7 +1885,7 @@ local function buildRobberyUI()
         panelButton.label.Text=binding=="PANEL_KEY" and "Press a key..." or "Panel Key: "..keyName(CONFIG.PANEL_KEY)
         speedText.Text=tostring(CONFIG.SPEED).." studs / second"
         heightText.Text=tostring(CONFIG.CRUISE_Y).." studs"
-        footer.Text="Toggle: "..keyName(CONFIG.TOGGLE_KEY).." | Panel: "..keyName(CONFIG.PANEL_KEY).." | v21"
+        footer.Text="Toggle: "..keyName(CONFIG.TOGGLE_KEY).." | Panel: "..keyName(CONFIG.PANEL_KEY)
         hint.Text="Robbery Control | "..keyName(CONFIG.PANEL_KEY)
 
 
@@ -2244,4 +2181,30 @@ task.spawn(function()
         task.wait(.1)
     end
 end)
+
+
 log(ctl.Paused and "Automation Off. Start with the UI or K." or "Automation On. K pauses or resumes.")
+
+ 
+ 
+task.spawn(function()
+    local nextPulse=os.clock()+8*60
+    ctl.AntiAFK=true
+    while ctl.Active do
+        task.wait(5)
+        if not ctl.Active then break end
+        if os.clock()>=nextPulse and not holding and not ctl.HoldName then
+            local focusedOK,focused=pcall(isrbxactive)
+            if focusedOK and focused then
+                local pressed=pcall(keypress,0x7E)
+                if pressed then
+                    task.wait(.05)
+                    pcall(keyrelease,0x7E)
+                    ctl.AntiAFKLastPulse=os.clock()
+                    nextPulse=os.clock()+8*60
+                end
+            end
+        end
+    end
+    ctl.AntiAFK=false
+end)
