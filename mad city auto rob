@@ -1,5 +1,4 @@
- 
-local CONFIG = {
+ local CONFIG = {
     ui = true,
     AUTO_START = false,
     SPEED = 400,
