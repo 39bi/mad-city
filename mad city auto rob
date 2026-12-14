@@ -1,4 +1,3 @@
--- Mad City robbery controller: target-bound collection and recoverable attempts.
 local CONFIG = {
     ui = true,
     AUTO_START = false,
